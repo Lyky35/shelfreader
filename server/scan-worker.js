@@ -34,6 +34,10 @@ const delayMs =
         case 'removed':
           log('scan', `removed  ${ev.title} — no longer on disk`);
           break;
+        case 'title-error':
+          // full query + error are in error.log; keep the scan going
+          logError('scan', `could not record "${ev.title}" (${ev.category}) — skipped`, ev.error);
+          break;
         case 'done':
           log(
             'scan',

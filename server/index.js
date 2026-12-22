@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
-import { q } from './db.js';
+import { q, replayTransactionLog } from './db.js';
 import { chapterImages, zipImages, openZip } from './scanner.js';
 import { log, logError } from './log.js';
 import {
@@ -540,5 +540,10 @@ app.listen(config.port, () => {
   log('server', `Shelfreader listening on http://localhost:${config.port}`);
   log('server', `library: ${config.libraryDir}`);
   log('server', `data:    ${config.dataDir}`);
+  // a previous crash may have left queries in transaction.log — replay them
+  const replayed = replayTransactionLog();
+  if (replayed) {
+    log('db', `replayed ${replayed} incomplete quer${replayed === 1 ? 'y' : 'ies'} from transaction.log`);
+  }
   startScan();
 });

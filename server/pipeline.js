@@ -75,7 +75,11 @@ export function startScan() {
   scanState.removed = 0;
   log('scan', 'starting background scan on a worker thread …');
 
-  scanWorker = new Worker(path.join(__dirname, 'scan-worker.js'));
+  // TX_LOG_ROLE gives each thread its own transaction log, so compaction can
+  // never race with another thread's appends (env replaces — spread process.env)
+  scanWorker = new Worker(path.join(__dirname, 'scan-worker.js'), {
+    env: { ...process.env, TX_LOG_ROLE: 'scan' },
+  });
 
   scanWorker.on('message', (ev) => {
     if (ev.type === 'title') {
@@ -138,7 +142,9 @@ export function metadataStatus() {
 
 function ensureMetaWorker() {
   if (metaWorker) return metaWorker;
-  metaWorker = new Worker(path.join(__dirname, 'metadata-worker.js'));
+  metaWorker = new Worker(path.join(__dirname, 'metadata-worker.js'), {
+    env: { ...process.env, TX_LOG_ROLE: 'metadata' },
+  });
 
   metaWorker.on('message', (msg) => {
     if (msg.type === 'result') {

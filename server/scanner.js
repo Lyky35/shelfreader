@@ -334,101 +334,111 @@ export async function* scanLibraryStream(delayMs = 0) {
       keepPaths.add(dbPath);
 
       // Upsert title + its chapters in one short transaction per title.
-      const outcome = transaction(() => {
-        let title = q.get(
-          'SELECT id FROM titles WHERE category = ? AND path IN (?, ?)',
-          category,
-          dbPath,
-          absPath
-        );
-        const action = title ? 'updated' : 'added';
-        if (title) {
-          // Metadata-fetched covers live in DATA_DIR and must survive rescans:
-          // when the folder has no cover of its own, keep the downloaded one.
-          let newCover = info.cover;
-          if (!newCover) {
-            const prev = q.get('SELECT cover FROM titles WHERE id = ?', title.id);
-            try {
-              if (prev?.cover && JSON.parse(prev.cover).data) newCover = prev.cover;
-            } catch {
-              // unreadable old spec — replace it with the library value
-            }
-          }
-          q.run(
-            'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
-            info.title,
-            info.subcat,
-            info.kind,
-            newCover,
-            info.pageCount,
-            info.chapters.length,
-            dbPath,
-            title.id
-          );
-        } else {
-          const res = q.run(
-            `INSERT INTO titles (category, title, subcat, path, kind, cover, page_count, chapter_count, added_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      // A title that still cannot be written after the db layer's retries is
+      // reported and skipped — one bad title must not end the scan.
+      let outcome;
+      try {
+        outcome = transaction(() => {
+          let title = q.get(
+            'SELECT id FROM titles WHERE category = ? AND path IN (?, ?)',
             category,
-            info.title,
-            info.subcat,
             dbPath,
-            info.kind,
-            info.cover,
-            info.pageCount,
-            info.chapters.length,
-            Date.now()
+            absPath
           );
-          title = { id: Number(res.lastInsertRowid) };
-          summary.titles++;
-        }
-
-        // Upsert chapters, drop stale ones
-        const keepChapterPaths = new Set();
-        for (const c of info.chapters) {
-          const abs = path.normalize(c.fullPath);
-          keepChapterPaths.add(abs);
-          keepChapterPaths.add(relPath(abs));
-        }
-        for (const old of q.all('SELECT id, path FROM chapters WHERE title_id = ?', title.id)) {
-          if (!keepChapterPaths.has(old.path)) q.run('DELETE FROM chapters WHERE id = ?', old.id);
-        }
-
-        info.chapters.forEach((c, i) => {
-          const cAbs = path.normalize(c.fullPath);
-          const cPath = relPath(cAbs);
-          const row = q.get(
-            'SELECT id FROM chapters WHERE title_id = ? AND path IN (?, ?)',
-            title.id,
-            cPath,
-            cAbs
-          );
-          if (row) {
+          const action = title ? 'updated' : 'added';
+          if (title) {
+            // Metadata-fetched covers live in DATA_DIR and must survive rescans:
+            // when the folder has no cover of its own, keep the downloaded one.
+            let newCover = info.cover;
+            if (!newCover) {
+              const prev = q.get('SELECT cover FROM titles WHERE id = ?', title.id);
+              try {
+                if (prev?.cover && JSON.parse(prev.cover).data) newCover = prev.cover;
+              } catch {
+                // unreadable old spec — replace it with the library value
+              }
+            }
             q.run(
-              'UPDATE chapters SET idx=?, title=?, kind=?, page_count=?, path=? WHERE id=?',
-              i + 1,
-              c.title,
-              c.kind,
-              c.pageCount,
-              cPath,
-              row.id
+              'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
+              info.title,
+              info.subcat,
+              info.kind,
+              newCover,
+              info.pageCount,
+              info.chapters.length,
+              dbPath,
+              title.id
             );
           } else {
-            q.run(
-              'INSERT INTO chapters (title_id, idx, title, kind, path, page_count) VALUES (?, ?, ?, ?, ?, ?)',
-              title.id,
-              i + 1,
-              c.title,
-              c.kind,
-              cPath,
-              c.pageCount
+            const res = q.run(
+              `INSERT INTO titles (category, title, subcat, path, kind, cover, page_count, chapter_count, added_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              category,
+              info.title,
+              info.subcat,
+              dbPath,
+              info.kind,
+              info.cover,
+              info.pageCount,
+              info.chapters.length,
+              Date.now()
             );
-            summary.chapters++;
+            title = { id: Number(res.lastInsertRowid) };
+            summary.titles++;
           }
-        });
 
-        return { id: title.id, action };
-      });
+          // Upsert chapters, drop stale ones
+          const keepChapterPaths = new Set();
+          for (const c of info.chapters) {
+            const abs = path.normalize(c.fullPath);
+            keepChapterPaths.add(abs);
+            keepChapterPaths.add(relPath(abs));
+          }
+          for (const old of q.all('SELECT id, path FROM chapters WHERE title_id = ?', title.id)) {
+            if (!keepChapterPaths.has(old.path)) q.run('DELETE FROM chapters WHERE id = ?', old.id);
+          }
+
+          info.chapters.forEach((c, i) => {
+            const cAbs = path.normalize(c.fullPath);
+            const cPath = relPath(cAbs);
+            const row = q.get(
+              'SELECT id FROM chapters WHERE title_id = ? AND path IN (?, ?)',
+              title.id,
+              cPath,
+              cAbs
+            );
+            if (row) {
+              q.run(
+                'UPDATE chapters SET idx=?, title=?, kind=?, page_count=?, path=? WHERE id=?',
+                i + 1,
+                c.title,
+                c.kind,
+                c.pageCount,
+                cPath,
+                row.id
+              );
+            } else {
+              q.run(
+                'INSERT INTO chapters (title_id, idx, title, kind, path, page_count) VALUES (?, ?, ?, ?, ?, ?)',
+                title.id,
+                i + 1,
+                c.title,
+                c.kind,
+                cPath,
+                c.pageCount
+              );
+              summary.chapters++;
+            }
+          });
+
+          return { id: title.id, action };
+        });
+      } catch (err) {
+        // the db layer already wrote the failing query to error.log
+        yield { type: 'title-error', title: info.title, category, error: err.message };
+        if (delayMs > 0) await sleep(delayMs);
+        continue;
+      }
 
       yield {
         type: 'title',

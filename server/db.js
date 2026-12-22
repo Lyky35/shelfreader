@@ -73,10 +73,176 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
 `);
 
+// ---------------------------------------------------------------- write resilience
+//
+// Concurrent writers (scan worker, metadata worker, HTTP thread) can collide:
+// in WAL mode a transaction whose snapshot went stale fails immediately with
+// SQLITE_BUSY / "database is locked" — the busy handler never gets a chance.
+// So every write is retried (the transaction as a whole, since a stale
+// snapshot needs a fresh one), with backoff, up to 3 retries.
+//
+// Every write query is also recorded in a transaction log (DATA_DIR) before it
+// runs and marked done after: if the process crashes mid-write, the log shows
+// which queries never completed and they are replayed on the next start.
+// Each thread writes its OWN log (transaction.log, transaction-scan.log,
+// transaction-metadata.log — role via TX_LOG_ROLE) so compaction can never
+// race with another thread's appends.
+// A query that still fails after its retries goes to error.log with its SQL.
+
+const TX_ROLE = process.env.TX_LOG_ROLE || '';
+const TX_LOG = path.join(config.dataDir, TX_ROLE ? `transaction-${TX_ROLE}.log` : 'transaction.log');
+const ERROR_LOG = path.join(config.dataDir, 'error.log');
+
+const RETRY_WAIT_MS = [50, 250, 1000]; // 3 retries after the first attempt
+const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+const sleepSync = (ms) => Atomics.wait(sleepBuf, 0, 0, ms);
+
+const isLocked = (err) =>
+  /SQLITE_BUSY|database is (table )?locked/i.test(`${err?.code ?? ''} ${err?.message ?? err}`);
+
+let txDepth = 0; // inside a transaction? then the transaction retries as a unit
+
+function retrySync(fn) {
+  if (txDepth > 0) return fn(); // nested: let the outer transaction retry
+  let attempt = 0;
+  for (;;) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isLocked(err) || attempt >= RETRY_WAIT_MS.length) throw err;
+      sleepSync(RETRY_WAIT_MS[attempt]);
+      attempt++;
+    }
+  }
+}
+
+let appendCount = 0;
+function appendLine(file, obj) {
+  try {
+    fs.appendFileSync(file, `${JSON.stringify(obj)}\n`);
+  } catch (err) {
+    console.error(`[db] could not write ${path.basename(file)}: ${err.message}`);
+  }
+  // keep transaction.log bounded during long scans
+  if (file === TX_LOG && ++appendCount % 2000 === 0) {
+    try {
+      if (fs.statSync(TX_LOG).size > 4 * 1024 * 1024) compactTxLog();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/** Parse one transaction log into the entries that never completed. */
+function openTxEntries(file) {
+  let lines;
+  try {
+    lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+  const open = new Map();
+  for (const line of lines) {
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue; // torn line from a crash — ignore
+    }
+    if (e.done || e.failed) open.delete(e.id);
+    else if (Number.isInteger(e.id)) open.set(e.id, e);
+  }
+  return [...open.values()].sort((a, b) => a.id - b.id);
+}
+
+/** Drop completed entries from this thread's log (keeps it small). */
+function compactTxLog() {
+  try {
+    const open = openTxEntries(TX_LOG);
+    fs.writeFileSync(TX_LOG, open.map((e) => `${JSON.stringify(e)}\n`).join(''));
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Re-run writes that were recorded but never completed (a crash lost the
+ * process between "started" and "done"). Reads every thread's transaction log,
+ * replays in timestamp order, then clears them. Best effort: a query that
+ * actually committed just before the crash is replayed again (at-least-once)
+ * or fails (e.g. UNIQUE violation) and lands in error.log instead.
+ * Returns how many entries were open.
+ */
+export function replayTransactionLog() {
+  let files;
+  try {
+    files = fs
+      .readdirSync(config.dataDir)
+      .filter((f) => /^transaction(-[\w-]+)?\.log$/.test(f))
+      .sort();
+  } catch {
+    return 0;
+  }
+  const open = [];
+  for (const f of files) {
+    for (const e of openTxEntries(path.join(config.dataDir, f))) {
+      open.push({ ...e, file: f });
+    }
+  }
+  if (!open.length) return 0;
+  open.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  for (const e of open) {
+    try {
+      db.prepare(e.sql).run(...(e.params || []));
+      appendLine(path.join(config.dataDir, e.file), { id: e.id, done: true, replayed: true });
+    } catch (err) {
+      appendLine(ERROR_LOG, {
+        ts: Date.now(),
+        id: e.id,
+        sql: e.sql,
+        params: e.params,
+        error: `replay failed: ${err.message}`,
+      });
+    }
+  }
+  for (const f of files) {
+    try {
+      fs.writeFileSync(path.join(config.dataDir, f), '');
+    } catch {
+      // ignore
+    }
+  }
+  return open.length;
+}
+
+let txSeq = 0;
+let txPending = null; // entries opened inside the current transaction attempt
+
+function runLogged(sql, params) {
+  const id = ++txSeq;
+  const entry = { id, ts: Date.now(), sql, params };
+  appendLine(TX_LOG, entry);
+  if (txPending) {
+    // inside a transaction: no per-statement retry — the transaction retries
+    // as a whole (a stale snapshot needs a fresh one, not a retry of the same)
+    txPending.push(entry);
+    return db.prepare(sql).run(...params);
+  }
+  try {
+    const result = retrySync(() => db.prepare(sql).run(...params));
+    appendLine(TX_LOG, { id, done: true });
+    return result;
+  } catch (err) {
+    appendLine(ERROR_LOG, { ts: Date.now(), id, sql, params, error: err.message });
+    appendLine(TX_LOG, { id, failed: true });
+    throw err;
+  }
+}
+
 export const q = {
-  get: (sql, ...params) => db.prepare(sql).get(...params),
-  all: (sql, ...params) => db.prepare(sql).all(...params),
-  run: (sql, ...params) => db.prepare(sql).run(...params),
+  get: (sql, ...params) => retrySync(() => db.prepare(sql).get(...params)),
+  all: (sql, ...params) => retrySync(() => db.prepare(sql).all(...params)),
+  run: (sql, ...params) => runLogged(sql, params),
 };
 
 // Migrations for databases created before a column existed.
@@ -92,13 +258,53 @@ if (!titleCols.includes('description')) {
 }
 
 export function transaction(fn) {
-  db.exec('BEGIN');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
+  let attempt = 0;
+  let pending = []; // log entries opened by the current attempt
+  for (;;) {
+    txDepth++;
+    txPending = pending;
+    try {
+      let result;
+      db.exec('BEGIN');
+      try {
+        result = fn();
+        db.exec('COMMIT');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      // every query of this attempt completed — close their log entries
+      for (const e of pending) appendLine(TX_LOG, { id: e.id, done: true });
+      return result;
+    } catch (err) {
+      const exhausted = !isLocked(err) || attempt >= RETRY_WAIT_MS.length;
+      for (const e of pending) {
+        if (exhausted) {
+          // final failure: the query never made it — error.log gets its SQL
+          appendLine(ERROR_LOG, {
+            ts: Date.now(),
+            id: e.id,
+            sql: e.sql,
+            params: e.params,
+            error: `transaction failed after ${RETRY_WAIT_MS.length} retries: ${err.message}`,
+          });
+        }
+        // close the entry either way: on a retry the next attempt re-logs the
+        // same queries with fresh ids, so leaving these open would replay them
+        // twice after a crash
+        appendLine(TX_LOG, { id: e.id, failed: true });
+      }
+      if (exhausted) throw err;
+      sleepSync(RETRY_WAIT_MS[attempt]);
+      attempt++;
+      pending = []; // fresh attempt, fresh log entries
+    } finally {
+      txDepth--;
+      txPending = null;
+    }
   }
 }
