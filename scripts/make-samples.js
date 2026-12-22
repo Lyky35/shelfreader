@@ -222,7 +222,7 @@ function proseChapter(title, from, count) {
 
 // ---------- main ----------
 function main() {
-  for (const cat of ['Books', 'Comics', 'Manga']) {
+  for (const cat of ['Books', 'Comics', 'Manga', 'Mags']) {
     fs.mkdirSync(path.join(LIB, cat), { recursive: true });
   }
   const tmpPages = path.join(LIB, '.tmp-pages');
@@ -329,6 +329,26 @@ function main() {
     makePages(dir, 5, 'One Shot');
     zipDir(dir, oneshot);
     done('Manga/Sample-OneShot.cbz');
+  }
+
+  // --- Mags ---
+  const mags = path.join(LIB, 'Mags');
+
+  // 8. Single-issue magazine (multi-page PDF)
+  const magPdf = path.join(mags, 'Sample-Magazine.pdf');
+  if (FORCE && exists(magPdf)) fs.rmSync(magPdf);
+  if (exists(magPdf)) skip('Mags/Sample-Magazine.pdf');
+  else {
+    const dir = path.join(tmpPages, 'magazine');
+    makePages(dir, 6, 'Sample Magazine');
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith('.png'))
+      .sort()
+      .map((f) => `"${path.join(dir, f)}"`)
+      .join(' ');
+    sh(`magick ${files} "${magPdf}"`);
+    done('Mags/Sample-Magazine.pdf');
   }
 
   // --- folder-series covers (nice-looking library) ---

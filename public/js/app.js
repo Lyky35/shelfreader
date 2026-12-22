@@ -316,8 +316,9 @@ async function renderDashboard() {
              <a href="#/library?status=unread">Browse them &rarr;</a></p></section>`
         : s.total === 0
           ? `<div class="empty">Your library folders are empty.<br>
-               Drop books, comics or manga into <code>library/Books</code>, <code>library/Comics</code>
-               or <code>library/Manga</code>, then hit the &#x21bb; button above to rescan.</div>`
+               Drop books, comics, manga or magazines into <code>library/Books</code>,
+               <code>library/Comics</code>, <code>library/Manga</code> or
+               <code>library/Mags</code>, then hit the &#x21bb; button above to rescan.</div>`
           : ''
     }`;
 }

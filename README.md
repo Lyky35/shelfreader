@@ -30,13 +30,14 @@ No tracking, no telemetry, no DRM dance — your files, your server.
   - **EPUB** — epub.js with percentage progress and resume-from-location.
   - **TXT** — plain text with scroll-position memory.
 - **Metadata** — one click fills a title's description and cover from public
-  APIs (AniList / MangaDex for manga & comics, Open Library for books);
-  stored locally, so the shelf works offline afterwards.
+  APIs (Open Library & Wikipedia for books, Wikipedia / optional ComicVine
+  for comics, AniList / MangaDex for manga); stored locally, so the shelf
+  works offline afterwards.
 - **Title pages** — every card opens a detail page with cover, synopsis,
   chapter list and your progress; reading starts from there.
 - **Mark finished / reset** per title, one click from the reader bar.
 - **Library scanner** — any top-level folder inside the library directory
-  becomes a category (`Books`, `Comics`, `Manga`, …); below it, folders are
+  becomes a category (`Books`, `Comics`, `Manga`, `Mags`, …); below it, folders are
   scanned **recursively at any depth**, so grouping folders like `letters/`
   or `numbers/` are descended into. Rescan on demand with the ↻ button.
 - **Background pipeline** — the site comes up first and is instantly usable;
@@ -72,7 +73,8 @@ npm start
 # open http://localhost:3000
 ```
 
-First run creates `library/Books`, `library/Comics` and `library/Manga`.
+First run creates `library/Books`, `library/Comics`, `library/Manga` and
+`library/Mags`.
 Drop your files in, hit ↻ (or restart), and register an account.
 
 Want to poke around immediately? Generate a demo library:
@@ -101,6 +103,7 @@ title's card.
 | `Manga/letters/One-Shot.cbz`         | standalone title (in a grouping folder)      |
 | `Books/Novel.epub`, `Books/Guide.pdf`, `Books/story.txt` | single-file books |
 | `Books/Boxed-Set/book.epub` + `cover.jpg` | folder holding one book file, with cover |
+| `Mags/Issue-2026-01.pdf`, `Mags/Wired/…` | magazines — single issues or a folder per magazine |
 
 How series folders are told apart from grouping folders:
 
@@ -134,6 +137,8 @@ library/
 │       ├── cover.jpg
 │       ├── Issue-01.cbz
 │       └── Issue-02.cbz
+├── Mags/
+│   └── Sample-Magazine.pdf
 └── Manga/
     ├── Sample-OneShot.cbz
     ├── letters/
@@ -193,6 +198,7 @@ ComicVine):
 | ------------------------- | -------------------------------------------------------- |
 | books (pdf/epub/txt)      | Open Library → **Wikipedia**                             |
 | comics (Comics category)  | ComicVine* → **Wikipedia** → Open Library → MangaDex → AniList |
+| magazines (Mags category) | **Wikipedia** → Open Library                            |
 | manga                     | AniList → MangaDex → **Wikipedia** → Open Library        |
 
 \* ComicVine is used when `COMICVINE_API_KEY` is set (free signup at

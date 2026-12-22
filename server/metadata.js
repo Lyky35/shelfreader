@@ -13,6 +13,7 @@ import { q } from './db.js';
  *   books (pdf/epub/txt, Books)      -> Open Library -> Wikipedia
  *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
  *                                       -> Open Library -> MangaDex -> AniList
+ *   magazines (Mags category)        -> Wikipedia -> Open Library
  *   manga (everything else)          -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
  *
@@ -311,10 +312,14 @@ async function downloadCover(titleId, coverUrl) {
  * Source order for one title. Book formats (and anything in the Books
  * category) go to Open Library first; the Comics category prefers comic-
  * specific sources (manga-flavoured CBZs still fall through to MangaDex /
- * AniList at the end); everything else is treated as manga. Wikipedia is
- * always in the chain as the universal fallback.
+ * AniList at the end); magazines live on Wikipedia and Open Library, not on
+ * the manga/comic databases; everything else is treated as manga. Wikipedia
+ * is always in the chain as the universal fallback.
  */
 function sourcesFor(t) {
+  if (t.category === 'Mags') {
+    return [searchWikipedia, searchOpenLibrary];
+  }
   if (BOOK_KINDS.has(t.kind) || t.category === 'Books') {
     return [searchOpenLibrary, searchWikipedia];
   }

@@ -23,7 +23,7 @@ Everything below explains the pieces, plus how to build from source instead.
 
 - Linux with Docker Engine (`docker version`)
 - Access to your library folder (the one containing `Books/`, `Comics/`,
-  `Manga/`, …) — pick one:
+  `Manga/`, `Mags/`, …) — pick one:
   - **Share it in place** (recommended, no duplication): mount the dataset
     from the main host at the same path. Read-only is fine — Shelfreader
     never writes to the library.
@@ -116,7 +116,7 @@ proxy: `-p 127.0.0.1:3000:3000`.
   `docker exec shelfreader ls /library`, then hit **↻** in the web UI after
   fixing the mount.
 - **Missing category folders on a read-only mount** — Shelfreader can't create
-  `Books/`/`Comics/`/`Manga/` inside a read-only mount; create them on the
+  `Books/`/`Comics/`/`Manga/`/`Mags/` inside a read-only mount; create them on the
   host side (or mount read-write).
 - **SELinux hosts (Fedora/RHEL)** — bind mounts need a relabel or the
   container can't read them:
