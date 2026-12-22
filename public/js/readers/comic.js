@@ -100,6 +100,7 @@ export async function start(ctx) {
     }
     if (page + delta > max) {
       if (chIdx < chapters.length - 1) {
+        ctx.markChapterRead?.(chapter()); // reached the end — chapter is read
         chIdx += 1;
         page = 1;
         if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1); ctx.syncChapterUI?.();

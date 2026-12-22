@@ -18,14 +18,15 @@ const ZOOM_STEP = 1.25;
 
 /** PDF reader (pdf.js). Remembers the current page (and position within the
  *  page) per user; zoom level and page fit are remembered per user, per
- *  title — across chapter switches too. Up/down keys scroll inside the
- *  page; left/right (and Space) turn the page. */
+ *  title — across chapter switches too. Up/down keys scroll with the
+ *  browser's own native scrolling (no scripted animation); left/right (and
+ *  Space) turn the page. */
 export async function start(ctx) {
   const { title, chapters, stage, foot, extra, save } = ctx;
   const chapter = ctx.chapter || chapters[0];
 
   stage.innerHTML = `
-    <div class="pdf-stage" data-scroll>
+    <div class="pdf-stage" data-scroll tabindex="0">
       <canvas data-canvas></canvas>
     </div>`;
   // The reader bar's extra slot may already hold the chapter selector —
@@ -222,7 +223,10 @@ export async function start(ctx) {
   /** Page forward — past the last page, carry on into the next chapter. */
   function nextPage() {
     if (page < numPages) return goto(page + 1);
-    if (nextChapter) return ctx.gotoChapter(nextChapter);
+    if (nextChapter) {
+      ctx.markChapterRead?.(chapter); // reached the end — this chapter is read
+      return ctx.gotoChapter(nextChapter);
+    }
   }
 
   /** Page back — before the first page, fall back into the previous chapter. */
@@ -276,11 +280,11 @@ export async function start(ctx) {
         break;
       case 'ArrowDown':
       case 'ArrowUp': {
-        // up/down scroll inside the page — they never turn the page.
-        // Instant, like a normal scrollbar step (no animated glide).
-        e.preventDefault();
-        const amount = Math.max(60, Math.round(scrollEl.clientHeight * 0.5));
-        scrollEl.scrollBy({ top: e.key === 'ArrowDown' ? amount : -amount });
+        // Scrolling is the browser's job, not ours: the stage is a native
+        // scroll container, so the browser's own key scrolling applies. If
+        // focus sits on a control, move it to the stage so the native
+        // scroll has somewhere to go. Never preventDefault, never animated.
+        if (document.activeElement !== scrollEl) scrollEl.focus({ preventScroll: true });
         break;
       }
       case 'Home':
@@ -303,6 +307,9 @@ export async function start(ctx) {
   window.addEventListener('resize', onResize);
 
   await show();
+  // Give the stage focus so the browser's native key scrolling works right
+  // away (arrow keys scroll the page; left/right/Space still turn it).
+  scrollEl.focus({ preventScroll: true });
 
   return () => {
     window.removeEventListener('keydown', onKey);

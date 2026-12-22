@@ -123,7 +123,10 @@ export async function start(ctx) {
 
   /** Page forward — at the end of the book, carry on into the next chapter. */
   function nextPage() {
-    if (atEnd && nextChapter) return ctx.gotoChapter(nextChapter);
+    if (atEnd && nextChapter) {
+      ctx.markChapterRead?.(chapter); // reached the end — this chapter is read
+      return ctx.gotoChapter(nextChapter);
+    }
     return rendition.next();
   }
 

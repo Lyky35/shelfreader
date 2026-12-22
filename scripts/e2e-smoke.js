@@ -414,6 +414,34 @@ async function main() {
     );
     console.log('  ✓ pdf reader: Next on the last page carries into the next chapter');
 
+    // ---- finishing a chapter (carrying over) marks it read automatically ----
+    await delay(600); // let the read-mark POST + progress save settle
+    const ch1State = await cdp.eval(
+      `(async () => { const d = await (await fetch('/api/title/${ids['Sample PDF Series']}')).json(); return d.chapters[0].read; })()`
+    );
+    if (ch1State !== true)
+      throw new Error('chapter 1 was not auto-marked read after carrying over');
+    const ch1Tick = await cdp.eval(
+      `(() => { const s = document.querySelector('select[title="Chapter"]'); return s?.options[0]?.textContent.startsWith('✓'); })()`
+    );
+    if (ch1Tick !== true) throw new Error('chapter 1 lacks its ✓ in the chapter dropdown');
+    console.log('  ✓ finishing a chapter marks it read automatically');
+
+    // ---- resume: reopening a title lands on the saved chapter, not chapter 1 ----
+    await cdp.eval(`location.hash = '#/library'`);
+    await delay(700);
+    await cdp.eval(`location.hash = '#/read/${ids['Sample PDF Series']}'`);
+    await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, {
+      desc: 'pdf reopened',
+    });
+    await cdp.waitFor(
+      `(() => { const t = document.querySelector('[data-tot]'); return t && /^[0-9]+$/.test(t.textContent); })()`,
+      { desc: 'pdf page count on reopen' }
+    );
+    const resumedCh = await cdp.eval(`document.querySelector('select[title="Chapter"]')?.value`);
+    if (resumedCh !== '2') throw new Error(`resume reopened at chapter ${resumedCh}, expected 2`);
+    console.log('  ✓ resume reopens at the chapter you left off');
+
     // ---- EPUB reader ----
     await cdp.eval(`location.hash = '#/read/${ids['Example-Novel']}'`);
     await cdp.waitFor(`document.querySelector('.epub-stage iframe') !== null`, { desc: 'epub iframe' });

@@ -585,6 +585,10 @@ body.reading { overflow: hidden; }
   overflow: auto;
   padding: 12px;
 }
+/* the stage is focusable so the browser's native key scrolling works; show a
+   ring only for keyboard focus, not for the programmatic focus on open */
+.pdf-stage:focus { outline: none; }
+.pdf-stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* margin:auto centers the page while it fits, and stays fully scrollable
    once zoom makes it wider than the viewport (flex centering clips it) */
 .pdf-stage canvas {

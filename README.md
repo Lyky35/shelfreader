@@ -28,11 +28,13 @@ No tracking, no telemetry, no DRM dance — your files, your server.
   - **PDF** — pdf.js rendering with fit-width / fit-height / 100% modes, a
     page jump box, and **zoom in/out** — the zoom level and the fit mode are
     remembered per user, per title, across chapters. **Up/down keys scroll**
-    the page normally; **left/right (and Space) turn it**.
+    the page with the browser's own native scrolling; **left/right (and
+    Space) turn it**.
   - **EPUB** — epub.js with percentage progress and resume-from-location.
   - **TXT** — plain text with scroll-position memory.
   - In every reader, **Next on the last page carries on into the next
-    chapter** (and Prev on the first page falls back into the previous one).
+    chapter** (and Prev on the first page falls back into the previous one) —
+    and the chapter you just finished is **marked read automatically**.
 - **Metadata** — one click fills a title's description and cover from public
   APIs (Open Library & Wikipedia for books, Wikipedia / optional ComicVine
   for comics, AniList / MangaDex for manga); stored locally, so the shelf
@@ -278,6 +280,10 @@ untouched rather than filled with something unrelated.
   mode** are stored per user, per title in the browser.
 - The reader saves automatically (debounced) as you turn pages, and flushes
   with `sendBeacon` when the tab closes.
+- Reopening a title resumes at the **chapter and position** you left off —
+  not the first chapter. And when you finish a chapter (carry over to the
+  next one), it is **marked read automatically**; the ✓ also shows up in the
+  chapter selector and on the title page.
 - Percent for multi-chapter titles is computed across all chapters, so the
   progress bar and "what's left" list stay meaningful across chapters.
 - **✓ Mark as read** on a title marks every chapter read and finishes it;

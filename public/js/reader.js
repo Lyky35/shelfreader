@@ -158,6 +158,23 @@ export async function openReader(view, titleId, chapterId) {
     }
   };
 
+  /** Mark a chapter read (idempotent). The readers call this when they move
+   *  past a chapter, so reading progress marks chapters on its own — the
+   *  manual ✓ buttons still work both ways. */
+  function markChapterRead(chapter) {
+    if (!chapter || readSet.has(chapter.id)) return;
+    readSet.add(chapter.id);
+    refreshChapterUI();
+    api(`/api/title/${titleId}/chapters/${chapter.id}/read`, {
+      method: 'POST',
+      body: { read: true },
+    }).catch(() => {
+      readSet.delete(chapter.id); // roll the optimistic mark back
+      refreshChapterUI();
+    });
+  }
+  ctx.markChapterRead = markChapterRead;
+
   // format readers call this when they navigate to another chapter
   ctx.syncChapterUI = refreshChapterUI;
   refreshChapterUI();
@@ -244,7 +261,23 @@ export async function openReader(view, titleId, chapterId) {
 
   ctx.gotoChapter = switchChapter;
 
-  await startReader(wanted || chapters[0], !!wanted);
+  // Where to start: an explicit ?ch= wins; otherwise continue where the user
+  // left off — the chapter saved in progress — not always the first chapter.
+  const prog = title.progress;
+  const savedChapter =
+    !wanted && prog?.chapter_id
+      ? chapters.find((c) => c.id === prog.chapter_id) || null
+      : null;
+  const startChapter = wanted || savedChapter || chapters[0];
+  try {
+    await startReader(startChapter, !!(wanted || savedChapter));
+  } catch (err) {
+    // A stale saved chapter (file moved or renamed since) shouldn't block
+    // reading — fall back to the first chapter. A failure on an explicitly
+    // requested chapter is real and gets reported.
+    if (wanted || startChapter === chapters[0]) throw err;
+    await startReader(chapters[0], false);
+  }
   if (ctx.chapterSelect) {
     const i = chapters.findIndex((c) => c.id === ctx.chapter.id);
     if (i >= 0) ctx.chapterSelect.value = String(i + 1);
