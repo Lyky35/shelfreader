@@ -39,6 +39,10 @@ No tracking, no telemetry, no DRM dance — your files, your server.
   becomes a category (`Books`, `Comics`, `Manga`, …); below it, folders are
   scanned **recursively at any depth**, so grouping folders like `letters/`
   or `numbers/` are descended into. Rescan on demand with the ↻ button.
+- **Background pipeline** — the site comes up first and is instantly usable;
+  the scan then runs on its own worker thread (one title at a time, 1 s
+  pause between them) and metadata lookups on a second one. The shelf
+  updates **live** while it runs, and every step and error is logged.
 - **Covers** — `cover.jpg`/`folder.jpg` in a series folder, or the first
   image inside a CBZ; nice placeholders otherwise.
 - Plain by design: one Express server, no build step, no frontend framework.
@@ -144,11 +148,32 @@ library/
                 └── 001/…png
 ```
 
+## Startup & background pipeline
+
+The server listens first — the login page works immediately, even on a huge
+library. Only then:
+
+1. **Scan worker thread** parses the folders, one title at a time, waiting
+   `TITLE_DELAY_MS` (default **1000 ms**) between titles. Each title is
+   written to the database as it is found and logged (`[scan] new
+   Manga/Berserk — 2 chapter(s), cover on disk`).
+2. Every scanned title is pushed to connected browsers over
+   **SSE** (`/api/events`), so cards appear on the shelf **live** — no
+   reload needed — and a "Scanning… N titles" badge shows in the top bar.
+3. **Metadata worker thread** picks up titles that still lack a synopsis
+   (unless `AUTO_METADATA=false`) and looks them up, also one at a time
+   with the same pause. Results and errors are logged (`[metadata] …`).
+
+The HTTP thread never does the parsing or the lookups itself, so the site
+stays fully responsive throughout. ↻ just asks the worker to run again.
+
 ## Metadata (descriptions & covers)
 
 Titles start with whatever `cover.jpg` / CBZ cover they have on disk. For
 the rest:
 
+- **Automatically** — a scanned title without a synopsis is looked up right
+  away on the metadata worker (turn off with `AUTO_METADATA=false`).
 - **Per title** — open it (cards link to a detail page) → **⬇ Fetch metadata**.
 - **Whole library** — Library → **⬇ Metadata** fetches every title missing a
   description, with live progress.
@@ -193,6 +218,8 @@ Environment variables or a `config.json` in the project root (env wins):
 | `DATA_DIR`       | `./data`       | SQLite database location         |
 | `SESSION_DAYS`   | `30`           | login session lifetime           |
 | `GROUP_FOLDERS`  | (empty)        | comma-separated folder names that are always groupings, e.g. `letters,numbers` |
+| `TITLE_DELAY_MS` | `1000`         | pause between titles while the scan / metadata workers run |
+| `AUTO_METADATA`  | `true`         | look up description + cover automatically for scanned titles |
 
 ```json
 { "port": 8080, "libraryDir": "/srv/books" }
@@ -209,7 +236,10 @@ All `/api/*` routes except auth require the session cookie:
 - `PUT|POST /api/title/:id/progress` — save `{chapter_id, page, percent, location}`
 - `POST /api/title/:id/finish`, `POST /api/title/:id/reset`
 - `GET /api/title/:id/cover`, `GET /api/chapter/:id/file`, `GET /api/chapter/:id/page/:n`
-- `POST /api/rescan`
+- `POST /api/rescan` — starts the background scan (409 while one runs)
+- `GET /api/status` — scan + metadata worker state
+- `GET /api/events` — SSE stream of scan/metadata progress
+- `POST /api/title/:id/metadata`, `POST /api/metadata/fetch-all`, `GET /api/metadata/status`
 
 ## Development
 

@@ -21,6 +21,8 @@ services:
       PORT: "3000"
       # SESSION_DAYS: "30"
       # GROUP_FOLDERS: "letters,numbers"   # folder names always treated as groupings
+      # TITLE_DELAY_MS: "1000"             # pause between titles while scanning/fetching metadata
+      # AUTO_METADATA: "true"              # auto-lookup description+cover for new titles
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e",

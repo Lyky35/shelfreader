@@ -4,8 +4,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { q } from './db.js';
-import { scanLibrary, chapterImages, zipImages, openZip } from './scanner.js';
-import { fetchMetadata } from './metadata.js';
+import { chapterImages, zipImages, openZip } from './scanner.js';
+import { log, logError } from './log.js';
+import {
+  startScan,
+  scanState,
+  sseHandler,
+  enqueueMetadata,
+  fetchOneMetadata,
+  resetMetaJob,
+  metadataStatus,
+} from './pipeline.js';
 import {
   hashPassword,
   verifyPassword,
@@ -353,71 +362,68 @@ app.get('/api/stats', requireAuth, (req, res) => {
   });
 });
 
+// The rescan runs on a worker thread so the request returns immediately;
+// progress arrives over SSE and the shelf updates itself.
 app.post('/api/rescan', requireAuth, (req, res) => {
-  const summary = scanLibrary();
-  res.json({ ok: true, summary });
+  if (!startScan()) {
+    return res.status(409).json({ error: 'A scan is already running.' });
+  }
+  res.json({ ok: true, started: true });
+});
+
+// ---------- live events (scan / metadata progress) ----------
+
+app.get('/api/events', requireAuth, sseHandler);
+
+app.get('/api/status', requireAuth, (req, res) => {
+  res.json({
+    scanning: scanState.running,
+    scanned: scanState.titles,
+    removed: scanState.removed,
+    metadata: metadataStatus(),
+  });
 });
 
 // ---------- metadata (descriptions + covers from public APIs) ----------
 
+// Single-title lookup: queued on the metadata worker thread, the request
+// waits for that title's result (several tabs waiting share one lookup).
 app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!getTitle(id)) return res.status(404).json({ error: 'Not found.' });
   try {
-    const result = await fetchMetadata(req.params.id);
-    if (!result) {
+    const msg = await fetchOneMetadata(id);
+    if (msg.error) {
+      return res.status(502).json({ error: `Metadata lookup failed: ${msg.error}` });
+    }
+    if (!msg.result) {
       return res.status(404).json({ error: 'No match found for this title on any metadata source.' });
     }
-    res.json(result);
+    res.json(msg.result);
   } catch (err) {
-    res.status(502).json({ error: `Metadata lookup failed: ${err.message}` });
+    res.status(500).json({ error: err.message });
   }
 });
 
-// Bulk fetch runs in the background (a big library takes a while); the UI
-// polls /api/metadata/status for progress.
-let metaJob = null;
-
+// Bulk fetch: queue every title that still lacks metadata (a big library
+// takes a while, so it runs in the background); the UI polls
+// /api/metadata/status for progress. Already-queued titles are deduplicated.
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
-  if (metaJob?.running) {
-    return res.status(409).json({ error: 'A metadata fetch is already running.' });
-  }
-  // titles with no description that were never matched before (a source that
-  // matched but had no synopsis is not retried — the per-title button does that)
   const targets = q.all(
-    `SELECT id, title FROM titles
+    `SELECT id FROM titles
       WHERE (description IS NULL OR description = '') AND meta_source IS NULL
       ORDER BY category, title`
   );
-  metaJob = { running: true, total: targets.length, done: 0, updated: 0, noMatch: [], failed: [] };
-  (async () => {
-    for (const t of targets) {
-      try {
-        const result = await fetchMetadata(t.id);
-        if (result) metaJob.updated++;
-        else metaJob.noMatch.push({ id: t.id, title: t.title });
-      } catch (err) {
-        metaJob.failed.push({ id: t.id, title: t.title, error: err.message });
-      }
-      metaJob.done++;
-      await new Promise((r) => setTimeout(r, 400)); // be polite to the APIs
-    }
-    metaJob.running = false;
-  })();
-  res.json({ started: targets.length });
+  resetMetaJob();
+  const started = enqueueMetadata(
+    targets.map((t) => t.id),
+    { job: true }
+  );
+  res.json({ started, running: metadataStatus().running });
 });
 
 app.get('/api/metadata/status', requireAuth, (req, res) => {
-  res.json(
-    metaJob
-      ? {
-          running: metaJob.running,
-          total: metaJob.total,
-          done: metaJob.done,
-          updated: metaJob.updated,
-          noMatch: metaJob.noMatch,
-          failed: metaJob.failed,
-        }
-      : { running: false, total: 0, done: 0, updated: 0, noMatch: [], failed: [] }
-  );
+  res.json(metadataStatus());
 });
 
 // ---------- content serving ----------
@@ -510,7 +516,7 @@ app.use((req, res) => {
 
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
-  console.error(err);
+  logError('http', 'unhandled request error', err);
   if (!res.headersSent) res.status(500).json({ error: 'Internal server error.' });
 });
 
@@ -527,13 +533,12 @@ for (const cat of config.defaultCategories) {
   }
 }
 
-const summary = scanLibrary();
-console.log(
-  `Library scan: ${summary.categories} categories, ${summary.titles} new titles, ` +
-    `${summary.chapters} new chapters, ${summary.removed} removed.`
-);
-
+// The site comes up first and is usable immediately. Only once it is
+// listening does the background scan start — on its own worker thread, one
+// title at a time, logging everything and updating the shelf live via SSE.
 app.listen(config.port, () => {
-  console.log(`Shelfreader listening on http://localhost:${config.port}`);
-  console.log(`Library: ${config.libraryDir}`);
+  log('server', `Shelfreader listening on http://localhost:${config.port}`);
+  log('server', `library: ${config.libraryDir}`);
+  log('server', `data:    ${config.dataDir}`);
+  startScan();
 });

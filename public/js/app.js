@@ -7,6 +7,7 @@ let me = null;
 let activeReader = null;
 let categories = null; // cached category names
 const libState = { cat: 'all', status: 'all', sort: 'default', q: '' };
+let refreshGrid = null; // set while the library page is on screen
 
 // ---------------------------------------------------------------- router
 
@@ -32,6 +33,7 @@ async function route() {
   const { path, params } = parseHash();
   teardownReader();
   view.classList.remove('wide');
+  refreshGrid = null; // the library grid (if any) is about to be replaced
 
   if (!me) {
     topbar.hidden = true;
@@ -62,6 +64,98 @@ async function route() {
   if (/^\/title\/\d+$/.test(path)) return renderTitleDetail(path.slice(7));
   if (path === '/library') return renderLibrary(params);
   return renderDashboard();
+}
+
+// ---------------------------------------------------------------- live events
+//
+// While the server scans the library (or fetches metadata) on its worker
+// threads, it pushes progress over SSE. The shelf updates itself live —
+// no reload needed.
+
+let events = null;
+let scanCount = 0;
+
+const scanBadgeEl = () => document.getElementById('scanBadge');
+
+function showScanBadge(text) {
+  const el = scanBadgeEl();
+  if (!el) return;
+  el.hidden = false;
+  el.textContent = text;
+}
+
+function hideScanBadge() {
+  const el = scanBadgeEl();
+  if (el) el.hidden = true;
+}
+
+// Batch live updates so a busy scan doesn't reload the grid on every title.
+const scheduleGridRefresh = debounce(() => {
+  if (me && refreshGrid) refreshGrid(true);
+}, 1000);
+
+function handleScanEvent(ev) {
+  if (ev.type === 'start') {
+    scanCount = 0;
+    showScanBadge('Scanning library…');
+  } else if (ev.type === 'title') {
+    scanCount++;
+    showScanBadge(`Scanning… ${scanCount} title${scanCount === 1 ? '' : 's'}`);
+    scheduleGridRefresh();
+  } else if (ev.type === 'removed') {
+    scheduleGridRefresh();
+  } else if (ev.type === 'done') {
+    hideScanBadge();
+    toast(
+      `Scan done: ${ev.summary.titles} new title${ev.summary.titles === 1 ? '' : 's'}, ` +
+        `${ev.summary.removed} removed.`
+    );
+    categories = null;
+    if (parseHash().path === '/') route(); // dashboard counts changed
+    else scheduleGridRefresh();
+  } else if (ev.type === 'error') {
+    hideScanBadge();
+    toast(`Scan error: ${ev.message}`);
+  }
+}
+
+function handleMetaEvent(ev) {
+  if (ev.type !== 'result') return;
+  const { path } = parseHash();
+  if (path === `/title/${ev.id}`) {
+    renderTitleDetail(ev.id); // cover/synopsis just changed — show them
+  } else if (ev.updated) {
+    scheduleGridRefresh(); // new cover/description appears on the shelf
+  }
+}
+
+function connectEvents() {
+  if (events) return;
+  events = new EventSource('/api/events');
+  events.addEventListener('scan', (e) => handleScanEvent(JSON.parse(e.data)));
+  events.addEventListener('metadata', (e) => handleMetaEvent(JSON.parse(e.data)));
+  // on error EventSource reconnects by itself (retry: 3000 from the server)
+}
+
+function disconnectEvents() {
+  if (events) {
+    events.close();
+    events = null;
+  }
+  hideScanBadge();
+}
+
+/** Page loaded mid-scan? Pick the indicator back up. */
+async function syncScanBadge() {
+  try {
+    const s = await api('/api/status');
+    if (s.scanning) {
+      scanCount = s.scanned || 0;
+      showScanBadge(`Scanning… ${scanCount} title${scanCount === 1 ? '' : 's'}`);
+    }
+  } catch {
+    // ignore — events will keep the badge in sync anyway
+  }
 }
 
 // ---------------------------------------------------------------- auth
@@ -290,8 +384,8 @@ async function renderLibrary(params) {
     }
   };
 
-  async function loadGrid() {
-    gridEl.innerHTML = '<div class="loading">Loading&hellip;</div>';
+  async function loadGrid(silent = false) {
+    if (!silent) gridEl.innerHTML = '<div class="loading">Loading&hellip;</div>';
     const qs = new URLSearchParams();
     if (libState.cat !== 'all') qs.set('category', libState.cat);
     if (libState.status !== 'all') qs.set('status', libState.status);
@@ -299,14 +393,18 @@ async function renderLibrary(params) {
     if (libState.q) qs.set('q', libState.q);
     try {
       const res = await api(`/api/library?${qs}`);
+      // a live refresh may have navigated away mid-flight
+      if (!document.contains(gridEl)) return;
       countEl.textContent = `${res.titles.length} title${res.titles.length === 1 ? '' : 's'}`;
       gridEl.innerHTML = res.titles.length
         ? res.titles.map(cardHTML).join('')
         : '<div class="empty">Nothing matches these filters.</div>';
     } catch (err) {
-      gridEl.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+      if (!silent) gridEl.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     }
   }
+  // the live-scan handler uses this to refresh the shelf without a flicker
+  refreshGrid = (silent) => loadGrid(silent);
 
   statusEl.onchange = () => {
     libState.status = statusEl.value;
@@ -338,11 +436,14 @@ async function renderLibrary(params) {
       } catch {
         return; // keep polling
       }
-      fetchAllBtn.textContent = `⬇ ${s.done}/${s.total}`;
+      fetchAllBtn.textContent = s.total ? `⬇ ${s.done}/${s.total}` : '⬇ …';
       if (!s.running) {
         stopPolling();
-        const notFound = (s.noMatch?.length || 0) + (s.failed?.length || 0);
-        toast(`Metadata: ${s.updated} updated, ${notFound} not found.`);
+        if (!s.total) toast('All metadata is up to date.');
+        else {
+          const notFound = (s.noMatch?.length || 0) + (s.failed?.length || 0);
+          toast(`Metadata: ${s.updated} updated, ${notFound} not found.`);
+        }
         fetchAllBtn.textContent = '⬇ Metadata';
         fetchAllBtn.disabled = false;
         loadGrid();
@@ -353,19 +454,16 @@ async function renderLibrary(params) {
     fetchAllBtn.disabled = true;
     try {
       const res = await api('/api/metadata/fetch-all', { method: 'POST' });
-      if (!res.started) {
+      if (!res.started && !res.running) {
         toast('No titles need metadata.');
         fetchAllBtn.disabled = false;
         return;
       }
-      fetchAllBtn.textContent = `⬇ 0/${res.started}`;
+      fetchAllBtn.textContent = '⬇ …';
       pollMeta();
     } catch (err) {
-      if (err.status === 409) pollMeta(); // already running (e.g. another tab)
-      else {
-        toast(err.message);
-        fetchAllBtn.disabled = false;
-      }
+      toast(err.message);
+      fetchAllBtn.disabled = false;
     }
   };
 
@@ -497,23 +595,22 @@ document.getElementById('logoutBtn').onclick = async () => {
   } catch {
     // ignore
   }
+  disconnectEvents();
   me = null;
   location.hash = '#/';
   await route();
 };
 
-document.getElementById('rescanBtn').onclick = async (e) => {
-  const btn = e.currentTarget;
-  btn.disabled = true;
+// The rescan runs on a worker thread; the shelf updates itself live while
+// it runs, so there is nothing to await here.
+document.getElementById('rescanBtn').onclick = async () => {
   try {
-    const res = await api('/api/rescan', { method: 'POST' });
-    toast(`Rescanned: ${res.summary.titles} new title(s), ${res.summary.removed} removed.`);
+    await api('/api/rescan', { method: 'POST' });
+    toast('Rescan started — the shelf updates live.');
     categories = null;
-    await route();
   } catch (err) {
-    toast(`Rescan failed: ${err.message}`);
-  } finally {
-    btn.disabled = false;
+    if (err.status === 409) toast('A scan is already running.');
+    else toast(`Rescan failed: ${err.message}`);
   }
 };
 
@@ -524,6 +621,10 @@ async function init() {
     me = null;
   }
   window.addEventListener('hashchange', route);
+  if (me) {
+    connectEvents();
+    syncScanBadge();
+  }
   await route();
 }
 

@@ -71,8 +71,10 @@ First run:
 
 1. Open `http://<target-ip>:3000`
 2. Create your account on the login page
-3. The library is scanned on startup and after every ↻ rescan — big
-   libraries take a few seconds on the first pass
+3. The site is up immediately; the library scan then runs in the background
+   on a worker thread (1 s between titles) and the shelf fills up live.
+   New titles without a synopsis are looked up automatically on a second
+   worker thread. Everything lands in `docker logs`
 
 ## 3. Day-2 operations
 

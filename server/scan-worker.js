@@ -1,0 +1,52 @@
+/**
+ * Scan worker thread.
+ *
+ * Parses the library folders on its own thread — the HTTP server stays free
+ * and responsive while this runs. One title at a time, with a configurable
+ * pause between titles (TITLE_DELAY_MS, default 1s). Every step and every
+ * error is logged; progress events are posted to the main thread, which
+ * pushes them to connected browsers so the shelf updates live.
+ */
+import { parentPort } from 'node:worker_threads';
+import { scanLibraryStream } from './scanner.js';
+import { log, logError } from './log.js';
+import { config } from './config.js';
+
+const delayMs =
+  Number.isFinite(config.titleDelayMs) && config.titleDelayMs >= 0 ? config.titleDelayMs : 1000;
+
+(async () => {
+  log('scan', `worker started — library: ${config.libraryDir}, ${delayMs} ms pause between titles`);
+  try {
+    for await (const ev of scanLibraryStream(delayMs)) {
+      switch (ev.type) {
+        case 'start':
+          log('scan', `categories: ${ev.categories.length ? ev.categories.join(', ') : '(none)'}`);
+          break;
+        case 'title':
+          log(
+            'scan',
+            `${ev.action === 'added' ? 'new    ' : 'updated'} ${ev.category}/${ev.title}` +
+              ` — ${ev.chapterCount} chapter(s)${ev.hasCover ? ', cover on disk' : ''}` +
+              `${ev.subcat ? ` [${ev.subcat}]` : ''}`
+          );
+          break;
+        case 'removed':
+          log('scan', `removed  ${ev.title} — no longer on disk`);
+          break;
+        case 'done':
+          log(
+            'scan',
+            `finished — ${ev.summary.titles} new title(s), ${ev.summary.chapters} new chapter(s), ` +
+              `${ev.summary.removed} removed`
+          );
+          break;
+      }
+      parentPort.postMessage(ev);
+    }
+    parentPort.postMessage({ type: 'exit', ok: true });
+  } catch (err) {
+    logError('scan', 'scan failed', err);
+    parentPort.postMessage({ type: 'exit', ok: false, error: err.message });
+  }
+})();

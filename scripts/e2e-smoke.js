@@ -186,6 +186,13 @@ async function main() {
     await cdp.screenshot('02-dashboard.png');
     console.log(`  ✓ registered ${username}, dashboard rendered`);
 
+    // ---- the startup scan runs in the background; wait for it ----
+    await cdp.waitFor(
+      `fetch('/api/status').then((r) => r.json()).then((s) => !s.scanning)`,
+      { timeout: 120000, desc: 'background scan to finish' }
+    );
+    console.log('  ✓ background scan finished');
+
     // ---- library ----
     await cdp.eval(`location.hash = '#/library'`);
     await cdp.waitFor(`document.querySelectorAll('.card-grid .card').length >= 7`, {
@@ -263,8 +270,14 @@ async function main() {
     // ---- PDF reader ----
     await cdp.eval(`location.hash = '#/read/${ids['Field-Guide']}'`);
     await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, { desc: 'pdf canvas' });
+    // the canvas exists (and has its default 300px width) before pdf.js has
+    // parsed the document — wait for the real page count instead
     await cdp.waitFor(
-      `(() => { const c = document.querySelector('.pdf-stage canvas'); return c && c.width > 100; })()`,
+      `(() => { const t = document.querySelector('[data-tot]'); return t && /^[0-9]+$/.test(t.textContent); })()`,
+      { desc: 'pdf page count' }
+    );
+    await cdp.waitFor(
+      `(() => { const c = document.querySelector('.pdf-stage canvas'); return c && c.width > 100 && c.height > 100; })()`,
       { desc: 'pdf page rendered' }
     );
     const pdfTotal = await cdp.eval(`document.querySelector('[data-tot]').textContent`);

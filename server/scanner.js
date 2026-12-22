@@ -241,11 +241,12 @@ function folderTitle(dir, category, subcat) {
 }
 
 /**
- * Recursively collect every title below a category directory. Grouping
- * folders are recursed into at any depth; lone book/cbz files found inside
- * them become standalone titles.
+ * Recursively yield every title below a category directory, one at a time.
+ * Grouping folders are recursed into at any depth; lone book/cbz files found
+ * inside them become standalone titles. Titles are yielded as soon as they
+ * are found, so the caller can write and report them incrementally.
  */
-function collectTitles(dir, category, subcat, out) {
+async function* iterTitles(dir, category, subcat) {
   let entries;
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.'));
@@ -258,27 +259,42 @@ function collectTitles(dir, category, subcat, out) {
 
     if (e.isFile()) {
       if (CBZ_EXTS.has(ext(e.name)) || FILE_KINDS[ext(e.name)]) {
-        out.push({ ...singleFileTitle(dir, e), category, subcat: subcat || null });
+        yield { ...singleFileTitle(dir, e), category, subcat: subcat || null };
       }
     } else if (e.isDirectory()) {
       const info = folderTitle(fullPath, category, subcat);
       if (info) {
-        out.push(info);
+        yield info;
       } else {
-        collectTitles(fullPath, category, subcat ? `${subcat}/${e.name}` : e.name, out);
+        yield* iterTitles(fullPath, category, subcat ? `${subcat}/${e.name}` : e.name);
       }
     }
   }
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /**
- * Scan the library root. Every top-level directory is a category
- * (Books, Comics, Manga, ...). Below a category, folders are recursed into
- * at any depth: folders that hold content are series, folders that hold
- * only other folders are groupings ("letters", "numbers", alphabet folders).
- * Returns a small summary.
+ * Scan the library root, streaming events while the work happens. Every
+ * top-level directory is a category (Books, Comics, Manga, ...). Below a
+ * category, folders are recursed into at any depth: folders that hold
+ * content are series, folders that hold only other folders are groupings
+ * ("letters", "numbers", alphabet folders).
+ *
+ * Each title is written to the database in its own short transaction and
+ * then yielded as an event; `delayMs` pauses between titles so a big library
+ * is parsed gently. The caller (a worker thread) decides what to do with
+ * the events — typically: log them and push them to connected browsers.
+ *
+ * Events:
+ *   { type: 'start',    categories: string[] }
+ *   { type: 'category', name: string }
+ *   { type: 'title',    action: 'added'|'updated', id, title, category,
+ *                        subcat, chapterCount, pageCount, hasCover }
+ *   { type: 'removed',  id, title }
+ *   { type: 'done',     summary: { categories, titles, chapters, removed } }
  */
-export function scanLibrary() {
+export async function* scanLibraryStream(delayMs = 0) {
   const root = config.libraryDir;
   try {
     fs.mkdirSync(root, { recursive: true });
@@ -298,36 +314,34 @@ export function scanLibrary() {
   }
 
   const summary = { categories: 0, titles: 0, chapters: 0, removed: 0 };
+  yield { type: 'start', categories };
 
-  transaction(() => {
-    for (const category of categories) {
-      const catDir = path.join(root, category);
+  for (const category of categories) {
+    yield { type: 'category', name: category };
+    const catDir = path.join(root, category);
 
-      // Titles removed from disk
-      const existing = q.all('SELECT id, path FROM titles WHERE category = ?', category);
-      const keepPaths = new Set();
+    // Titles removed from disk
+    const existing = q.all('SELECT id, path, title FROM titles WHERE category = ?', category);
+    const keepPaths = new Set();
 
-      // Everything below the category, recursed through grouping folders
-      const infos = [];
-      collectTitles(catDir, category, '', infos);
+    for await (const info of iterTitles(catDir, category, '')) {
+      // Store library-relative paths; keep both forms around so rows written
+      // by older versions (absolute paths) still match and are migrated in
+      // place instead of being deleted (which would wipe reading progress).
+      const absPath = path.normalize(info.fullPath);
+      const dbPath = relPath(absPath);
+      keepPaths.add(absPath);
+      keepPaths.add(dbPath);
 
-      for (const info of infos) {
-        // Store library-relative paths; keep both forms around so rows written
-        // by older versions (absolute paths) still match and are migrated in
-        // place instead of being deleted (which would wipe reading progress).
-        const absPath = path.normalize(info.fullPath);
-        const dbPath = relPath(absPath);
-        keepPaths.add(absPath);
-        keepPaths.add(dbPath);
-
-        // Upsert title
+      // Upsert title + its chapters in one short transaction per title.
+      const outcome = transaction(() => {
         let title = q.get(
           'SELECT id FROM titles WHERE category = ? AND path IN (?, ?)',
           category,
           dbPath,
           absPath
         );
-        const now = Date.now();
+        const action = title ? 'updated' : 'added';
         if (title) {
           // Metadata-fetched covers live in DATA_DIR and must survive rescans:
           // when the folder has no cover of its own, keep the downloaded one.
@@ -363,7 +377,7 @@ export function scanLibrary() {
             info.cover,
             info.pageCount,
             info.chapters.length,
-            now
+            Date.now()
           );
           title = { id: Number(res.lastInsertRowid) };
           summary.titles++;
@@ -383,7 +397,7 @@ export function scanLibrary() {
         info.chapters.forEach((c, i) => {
           const cAbs = path.normalize(c.fullPath);
           const cPath = relPath(cAbs);
-          let row = q.get(
+          const row = q.get(
             'SELECT id FROM chapters WHERE title_id = ? AND path IN (?, ?)',
             title.id,
             cPath,
@@ -412,28 +426,47 @@ export function scanLibrary() {
             summary.chapters++;
           }
         });
-      }
 
-      for (const old of existing) {
-        if (!keepPaths.has(old.path)) {
-          q.run('DELETE FROM titles WHERE id = ?', old.id);
-          summary.removed++;
-        }
-      }
-      summary.categories++;
+        return { id: title.id, action };
+      });
+
+      yield {
+        type: 'title',
+        action: outcome.action,
+        id: outcome.id,
+        title: info.title,
+        category,
+        subcat: info.subcat,
+        chapterCount: info.chapters.length,
+        pageCount: info.pageCount,
+        hasCover: !!info.cover,
+      };
+
+      // A pause between titles: keeps the parse gentle and gives the site a
+      // moment to update before the next one lands.
+      if (delayMs > 0) await sleep(delayMs);
     }
 
-    // Titles whose whole category directory disappeared
-    const allCats = q.all('SELECT DISTINCT category FROM titles');
-    for (const { category } of allCats) {
-      if (!categories.includes(category)) {
-        const res = q.run('DELETE FROM titles WHERE category = ?', category);
-        summary.removed += res.changes;
+    for (const old of existing) {
+      if (!keepPaths.has(old.path)) {
+        q.run('DELETE FROM titles WHERE id = ?', old.id);
+        summary.removed++;
+        yield { type: 'removed', id: old.id, title: old.title };
       }
     }
-  });
+    summary.categories++;
+  }
 
-  return summary;
+  // Titles whose whole category directory disappeared
+  const allCats = q.all('SELECT DISTINCT category FROM titles');
+  for (const { category } of allCats) {
+    if (!categories.includes(category)) {
+      const res = q.run('DELETE FROM titles WHERE category = ?', category);
+      summary.removed += res.changes;
+    }
+  }
+
+  yield { type: 'done', summary };
 }
 
 /** Resolved image list for an `images` chapter (cached by mtime of the dir). */

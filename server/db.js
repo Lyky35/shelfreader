@@ -10,6 +10,9 @@ export const db = new DatabaseSync(path.join(config.dataDir, 'shelfreader.db'));
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
+  -- scan/metadata worker threads write concurrently with the HTTP thread;
+  -- wait for the write lock instead of failing with SQLITE_BUSY
+  PRAGMA busy_timeout = 15000;
 
   CREATE TABLE IF NOT EXISTS users (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -91,8 +94,9 @@ if (!titleCols.includes('description')) {
 export function transaction(fn) {
   db.exec('BEGIN');
   try {
-    fn();
+    const result = fn();
     db.exec('COMMIT');
+    return result;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
