@@ -107,6 +107,7 @@ title's card.
 | `Books/Boxed-Set/book.epub` + `cover.jpg` | folder holding one book file, with cover |
 | `Mags/Issue-2026-01.pdf`, `Mags/Wired/…` | magazines — single issues or a folder per magazine |
 | `Manga/Archival/Series 01.cbz`, `Series 02.cbz`, … | loose files sharing a name become **one series** (see below) |
+| `Books/Aristotle/` holding 100 `Aristotle - …epub` | one **Aristotle** collection series (see below) |
 
 How series folders are told apart from grouping folders:
 
@@ -118,20 +119,33 @@ How series folders are told apart from grouping folders:
   files become standalone titles;
 - `cover.jpg`/`folder.jpg` in a series folder is a cover, never a page.
 
-Two edge cases: a folder whose direct contents are **only** loose CBZ/book
-files (`letters/{A.cbz, B.cbz}`) is read as one series with those files as
+Two edge cases: a folder whose direct contents are **only** loose CBZ files
+(`letters/{A.cbz, B.cbz}`) is read as one series with those files as
 chapters — put each title in its own subfolder if you want them separate.
 And folder names listed in `GROUP_FOLDERS` (e.g. `letters,numbers`) are
 **always** groupings, whatever they contain.
+
+A folder of loose **books** (no CBZ, no subfolders) is a grouping too: books
+sharing a name stem merge into one collection — `Aristotle/` holding
+`Aristotle - Ethics…epub`, `Aristotle's Politics…epub`, … becomes a single
+series **Aristotle** with every book a chapter; a pile of unrelated books
+(`IT/` with 191 assorted tech titles) keeps each book as its own title. A
+lone book file makes the folder a single-book title — and it wins over a
+stray cover scan sitting next to it. A stray book file next to a CBZ/image
+series joins that series as a chapter instead of being dropped.
 
 When a folder ends up a grouping but its loose files clearly belong together,
 they are merged **by name**: `One-Punch Man (Digital)/` holding
 `One-Punch Man 161.cbz`, `…162.cbz`, `…163.cbz` — plus a stray empty
 subfolder that forces the grouping — becomes a single series **One-Punch
 Man**, every file a chapter you can pick from the chapter selector. Reading
-progress and chapter read marks carry over when this happens. Merging only
-applies when the folder's loose files share one name stem; otherwise each
-file stays its own title.
+progress and chapter read marks carry over when this happens — and when a
+standalone title's file joins a merged series, or a collapsed folder's book
+becomes its own title. Merging only applies when the folder's loose files
+share one name stem; a narrow stem folds into a broader one (`…Aesthetics
+Volume I/II` under `Hegel, G.W.F.`), otherwise each file stays its own
+title. The same book in two formats (`X.epub` + `X.pdf`) is not its own
+series: it stays two titles, or joins the collection its twin is in.
 
 Supported page images: `jpg, jpeg, png, gif, webp, avif, bmp`.
 Archives: `.cbz` (zip). Chapters sort naturally (`Chapter-2` before

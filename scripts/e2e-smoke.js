@@ -318,6 +318,33 @@ async function main() {
     if (merged.strays !== 0) throw new Error(`${merged.strays} stray standalone titles left`);
     console.log('  ✓ same-named loose files grouped into one series');
 
+    // ---- pure loose-book folder: collection merges, fold works, book beats image ----
+    const books = await cdp.eval(`(async () => {
+      const lib = await (await fetch('/api/library')).json();
+      const find = (t) => lib.titles.find((x) => x.title === t) || null;
+      const collection = find('Sample Collection');
+      const philosopher = find('Sample Philosopher');
+      const standalone = find('Sample Standalone Book');
+      return {
+        collection: collection && { ch: collection.chapter_count, kind: collection.kind },
+        phil: philosopher && { ch: philosopher.chapter_count, kind: philosopher.kind },
+        standalone: standalone && { ch: standalone.chapter_count, kind: standalone.kind },
+      };
+    })()`);
+    if (!books.collection || books.collection.ch !== 3)
+      throw new Error(
+        `loose-book collection not merged into one 3-chapter series: ${JSON.stringify(books.collection)}`
+      );
+    if (!books.phil || books.phil.ch !== 4)
+      throw new Error(
+        `narrow stem not folded into the broad series (expected 4 chapters): ${JSON.stringify(books.phil)}`
+      );
+    if (!books.standalone || books.standalone.kind !== 'pdf' || books.standalone.ch !== 1)
+      throw new Error(
+        `single book lost to its stray cover image: ${JSON.stringify(books.standalone)}`
+      );
+    console.log('  ✓ loose-book folders: collection merged, stems folded, book beats cover');
+
     // ---- PDF reader ----
     await cdp.eval(`location.hash = '#/read/${ids['Field-Guide']}'`);
     await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, { desc: 'pdf canvas' });

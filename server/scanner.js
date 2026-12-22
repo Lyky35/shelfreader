@@ -7,6 +7,8 @@ import { config } from './config.js';
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp']);
 const CBZ_EXTS = new Set(['.cbz']);
 const FILE_KINDS = { '.pdf': 'pdf', '.epub': 'epub', '.txt': 'txt' };
+/** Chapter kinds that make a lone-content folder a book (not a "folder" series). */
+const BOOK_KINDS = new Set(Object.values(FILE_KINDS));
 const COVER_NAMES = /^(cover|folder|front[\s_-]?cover)\.(jpe?g|png|webp|avif|gif|bmp)$/i;
 
 const nat = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
@@ -172,30 +174,51 @@ function scanFolderChapters(dir) {
   }
 
   if (candidates.length) {
+    // Loose book files join the series as chapters — a stray pdf/epub/txt
+    // next to the cbz/folder chapters must not be silently dropped.
+    for (const e of entries) {
+      if (e.isFile() && FILE_KINDS[ext(e.name)]) {
+        candidates.push({
+          sortKey: base(e.name),
+          chapter: {
+            title: base(e.name),
+            fullPath: path.join(dir, e.name),
+            kind: FILE_KINDS[ext(e.name)],
+            pageCount: null,
+          },
+        });
+      }
+    }
     candidates.sort((a, b) => nat(a.sortKey, b.sortKey));
     return candidates.map((c) => c.chapter);
   }
 
-  // No sub-chapters: loose images (covers excluded) form one chapter...
-  const loose = contentImages(dir);
-  if (loose.length) {
-    return [{ title: 'Full', fullPath: dir, kind: 'images', pageCount: loose.length }];
-  }
-
-  // ...otherwise a lone pdf/epub/txt makes it a single-chapter book.
-  const bookFile = entries
-    .filter((e) => e.isFile() && FILE_KINDS[ext(e.name)])
-    .map((e) => e.name)
-    .sort(nat)[0];
-  if (bookFile) {
+  // No sub-chapters: loose pdf/epub/txt files decide. A lone book makes it a
+  // single-chapter book (stray cover images are ignored — 325 folders in the
+  // wild are "book.epub + its cover.jpg", and the book is what people want).
+  const bookFiles = entries.filter((e) => e.isFile() && FILE_KINDS[ext(e.name)]);
+  if (bookFiles.length === 1) {
+    const name = bookFiles[0].name;
     return [
       {
-        title: base(bookFile),
-        fullPath: path.join(dir, bookFile),
-        kind: FILE_KINDS[ext(bookFile)],
+        title: base(name),
+        fullPath: path.join(dir, name),
+        kind: FILE_KINDS[ext(name)],
         pageCount: null,
       },
     ];
+  }
+
+  // Two or more loose books are NOT collapsed onto the first one: the folder
+  // becomes a grouping and the files are re-handled one level up — merged
+  // into a collection series when their names share a stem, standalone
+  // titles otherwise (see groupLooseFiles).
+  if (bookFiles.length > 1) return [];
+
+  // ...otherwise loose images (covers excluded) form one chapter...
+  const loose = contentImages(dir);
+  if (loose.length) {
+    return [{ title: 'Full', fullPath: dir, kind: 'images', pageCount: loose.length }];
   }
 
   return [];
@@ -226,6 +249,7 @@ const VOL_TAIL = /\s+(?:vol(?:ume)?|pt|part|issue|nr|no)\.?$/i;
  * Hobbit" share nothing usable — a bare "The" is too generic to group on.
  */
 function pairStem(a, b) {
+  if (a === b) return null; // same name, different format (epub+pdf) — not a series
   let i = 0;
   const n = Math.min(a.length, b.length);
   while (i < n && a[i] === b[i]) i++;
@@ -233,18 +257,23 @@ function pairStem(a, b) {
   const sp = lcp.lastIndexOf(' ');
   if (sp < 0) return null; // no full shared word — too weak to group on
   let stem = lcp.slice(0, sp).replace(VOL_TAIL, '');
-  stem = stem.replace(/[\s\-–—_(\[]+$/, '');
+  stem = stem.replace(/[\s\-–—_,(\[]+$/, '');
   if (!stem) return null;
   if (stem.split(/\s+/).length < 2 && stem.length < 5) return null;
   return stem;
 }
+
+/** Word-boundary character following a stem: "One-Punch Man 161", "Aristotle's Ethics", "…Fine Art, Volume I". */
+const BOUND_CHAR = /[\s\d\-–—_,'’_(\[]/;
 
 /** Does `fileName` start with `stem` at a word boundary ("One-Punch Mansion" is not "One-Punch Man")? */
 function startsLike(fileName, stem) {
   const b = base(fileName);
   if (!b.startsWith(stem)) return false;
   const next = b[stem.length];
-  return next === undefined || /[\s\d\-–—_(\[]/.test(next);
+  // apostrophes count as part of a word: "Aristotle's Ethics" belongs to the
+  // "Aristotle" collection just like "Aristotle - Ethics" does
+  return next === undefined || BOUND_CHAR.test(next);
 }
 
 /**
@@ -323,11 +352,49 @@ function groupLooseFiles(dir, looseEntries, category, subcat) {
     i = j;
   }
 
-  const merged = groups.filter((g) => g.stem);
+  // A stem that extends another stem at a word boundary ("Hegel, G.W.F. -
+  // Aesthetics … Volume" seeded by a Vol I/II pair, under the broader
+  // "Hegel, G.W.F.") is the same collection seen more narrowly: fold the
+  // files into the broadest stem so one series can cover the whole shelf.
+  const seeded = groups.filter((g) => g.stem);
+  const rootOf = (stem) => {
+    let best = stem;
+    for (const h of seeded) {
+      if (
+        h.stem !== stem &&
+        stem.startsWith(h.stem) &&
+        BOUND_CHAR.test(stem[h.stem.length])
+      ) {
+        if (h.stem.length < best.length) best = h.stem;
+      }
+    }
+    return best;
+  };
+  const buckets = new Map(); // broadest stem -> files
+  for (const g of seeded) {
+    const root = rootOf(g.stem);
+    if (!buckets.has(root)) buckets.set(root, []);
+    buckets.get(root).push(...g.files);
+  }
+
+  const merged = [...buckets].map(([stem, files]) => ({ stem, files }));
   if (merged.length !== 1) return sorted.map(standalone);
   const g = merged[0];
-  const rest = groups.filter((x) => x !== g).flatMap((x) => x.files);
-  return [mergedSeries(dir, g.stem, g.files, category, subcat), ...rest.map(standalone)];
+  // A same-named format pair (X.epub + X.pdf) never seeds a series, but when
+  // one copy already rides along in the merged series the other one belongs
+  // there too — not as a stray standalone title next to its own twin.
+  const inSeries = new Set(g.files);
+  const seriesBases = new Set(g.files.map((e) => base(e.name)));
+  for (const e of sorted) {
+    if (!inSeries.has(e) && seriesBases.has(base(e.name))) {
+      inSeries.add(e);
+      g.files.push(e);
+    }
+  }
+  return [
+    mergedSeries(dir, g.stem, g.files, category, subcat),
+    ...sorted.filter((e) => !inSeries.has(e)).map(standalone),
+  ];
 }
 
 /**
@@ -376,7 +443,7 @@ function folderTitle(dir, category, subcat) {
   );
   if (nonImageSubdirs.length && hasLooseBooks) return null;
 
-  const kind = chapters.length === 1 && FILE_KINDS[chapters[0].kind] ? chapters[0].kind : 'folder';
+  const kind = chapters.length === 1 && BOOK_KINDS.has(chapters[0].kind) ? chapters[0].kind : 'folder';
   return {
     category,
     title: path.basename(dir),
@@ -603,7 +670,27 @@ function migrateProgressFrom(old, category) {
       variants[1],
       variants[2],
       old.id
-    );
+    ) ||
+      // A collapsed pure-loose-book folder (old path = folder, one chapter =
+      // the first file) leaves no title at the folder path any more: the file
+      // lives on as a standalone title of its own. Migrate through that.
+      (() => {
+        for (const oc of q.all('SELECT id, path FROM chapters WHERE title_id = ?', old.id)) {
+          const abs = path.resolve(config.libraryDir, oc.path);
+          const t = q.get(
+            `SELECT id, chapter_count FROM titles
+              WHERE category = ? AND path IN (?, ?, ?) AND id != ?
+              LIMIT 1`,
+            category,
+            oc.path,
+            abs,
+            relPath(abs),
+            old.id
+          );
+          if (t) return { title_id: t.id, idx: 1, chapter_count: t.chapter_count };
+        }
+        return null;
+      })();
     if (!target) return;
 
     // map the old title's chapters (and their read marks) onto the new one

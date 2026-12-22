@@ -279,6 +279,68 @@ function main() {
     done('Books/Short-Story.txt');
   }
 
+  // 3b. Pure loose-book collection: several books sharing a name stem and no
+  //     subfolders. They merge into one series — previously only the first
+  //     book was indexed and the rest were silently dropped.
+  const collection = path.join(books, 'Sample Collection');
+  if (FORCE && exists(collection)) fs.rmSync(collection, { recursive: true, force: true });
+  if (exists(collection)) skip('Books/Sample Collection/');
+  else {
+    fs.mkdirSync(collection, { recursive: true });
+    for (const n of ['01', '02', '03']) {
+      fs.writeFileSync(
+        path.join(collection, `Sample Collection ${n}.txt`),
+        [
+          `SAMPLE COLLECTION — VOLUME ${n}`,
+          '',
+          ...LOREM.slice(0, 4).map((p) => `${p}\n`),
+        ].join('\n')
+      );
+    }
+    done('Books/Sample Collection/ (3 loose books → one series)');
+  }
+
+  // 3c. Single book + stray image: the book wins over an image "Full"
+  //     chapter — hundreds of real folders are "book.epub + its cover scan".
+  const standaloneBook = path.join(books, 'Sample Standalone Book');
+  if (FORCE && exists(standaloneBook)) fs.rmSync(standaloneBook, { recursive: true, force: true });
+  if (exists(standaloneBook)) skip('Books/Sample Standalone Book/');
+  else {
+    fs.mkdirSync(standaloneBook, { recursive: true });
+    const dir = path.join(tmpPages, 'standalone-book');
+    makePages(dir, 2, 'Standalone Book');
+    sh(
+      `magick "${path.join(dir, 'page-01.png')}" "${path.join(standaloneBook, 'Sample Standalone Book.pdf')}"`
+    );
+    makePage(path.join(standaloneBook, 'Sample Standalone Book.jpg'), 'Standalone Book', 1);
+    done('Books/Sample Standalone Book/ (book beats stray cover image)');
+  }
+
+  // 3d. Narrow stem folds into the broad one: a "Volume I/II" pair seeds a
+  //     narrow stem, but every file belongs to the one "Sample Philosopher"
+  //     collection — one series, not a fold-back to standalone titles.
+  const philosopher = path.join(books, 'Sample Philosopher');
+  if (FORCE && exists(philosopher)) fs.rmSync(philosopher, { recursive: true, force: true });
+  if (exists(philosopher)) skip('Books/Sample Philosopher/');
+  else {
+    fs.mkdirSync(philosopher, { recursive: true });
+    const names = [
+      'Sample Philosopher - Aesthetics, Volume I [tr. Knox]',
+      'Sample Philosopher - Aesthetics, Volume II [tr. Knox]',
+      'Sample Philosopher - Ethics [tr. Williams]',
+      'Sample Philosopher - Logic [tr. Wallace]',
+    ];
+    names.forEach((name, i) => {
+      fs.writeFileSync(
+        path.join(philosopher, `${name}.txt`),
+        [`SAMPLE PHILOSOPHER — ${name}`, '', ...LOREM.slice(i, i + 3).map((p) => `${p}\n`)].join(
+          '\n'
+        )
+      );
+    });
+    done('Books/Sample Philosopher/ (4 books, stems folded into one series)');
+  }
+
   // --- Comics ---
   const comics = path.join(LIB, 'Comics');
 
