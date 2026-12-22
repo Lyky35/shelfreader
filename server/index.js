@@ -103,6 +103,16 @@ function parseChaptersRead(json) {
   }
 }
 
+/** genres is stored as a JSON array of tag strings. */
+function parseGenres(json) {
+  try {
+    const arr = JSON.parse(json || '[]');
+    return Array.isArray(arr) ? arr.map(String).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** DB paths are library-relative so the database survives the library being
  *  mounted somewhere else (host path vs container path). Absolute paths from
  *  older versions are used as-is. */
@@ -123,6 +133,7 @@ function titleWithProgress(title, userId) {
     has_cover: !!title.cover,
     description: title.description || null,
     meta_source: title.meta_source || null,
+    genres: parseGenres(title.genres),
     progress: progress
       ? {
           chapter_id: progress.chapter_id,
@@ -130,6 +141,7 @@ function titleWithProgress(title, userId) {
           chapter_idx: progress.chapter_idx,
           page: progress.page,
           percent: progress.percent,
+          location: progress.location || null,
           finished: !!progress.finished,
           chapters_read: parseChaptersRead(progress.chapters_read),
           updated_at: progress.updated_at,
@@ -186,59 +198,112 @@ app.get('/api/me', requireAuth, (req, res) => {
 // ---------- library ----------
 
 app.get('/api/library', requireAuth, (req, res) => {
-  const { category, q: search, status } = req.query;
-  let sql = `
-    SELECT t.*, p.page, p.percent, p.finished, p.updated_at AS progress_updated,
-           p.chapter_id AS prog_chapter_id,
-           c.title AS current_chapter, c.idx AS current_chapter_idx, c.page_count AS chapter_pages
-      FROM titles t
-      LEFT JOIN progress p ON p.title_id = t.id AND p.user_id = ?
-      LEFT JOIN chapters c ON c.id = p.chapter_id
-     WHERE 1=1`;
+  const { category, q: search, status, genre } = req.query;
+
+  // Filters shared by the count and the page query.
+  let where = '';
   const params = [req.user.id];
   if (category && category !== 'all') {
-    sql += ' AND t.category = ?';
+    where += ' AND t.category = ?';
     params.push(category);
   }
   if (search) {
-    sql += ' AND t.title LIKE ?';
+    where += ' AND t.title LIKE ?';
     params.push(`%${search}%`);
   }
-  if (status === 'finished') sql += ' AND p.finished = 1';
-  else if (status === 'reading') sql += ' AND p.finished = 0 AND p.percent > 0';
-  else if (status === 'unread') sql += ' AND (p.title_id IS NULL OR p.percent = 0)';
+  if (genre) {
+    // genres is a JSON array of quoted tags; match the exact tag, and keep
+    // LIKE wildcards in user input from widening the filter
+    const g = String(genre).replace(/[%"_]/g, '');
+    if (g) {
+      where += ' AND t.genres LIKE ?';
+      params.push(`%"${g}"%`);
+    }
+  }
+  if (status === 'finished') where += ' AND p.finished = 1';
+  else if (status === 'reading') where += ' AND p.finished = 0 AND p.percent > 0';
+  else if (status === 'unread') where += ' AND (p.title_id IS NULL OR p.percent = 0)';
 
-  sql +=
+  const from = `
+      FROM titles t
+      LEFT JOIN progress p ON p.title_id = t.id AND p.user_id = ?
+      LEFT JOIN chapters c ON c.id = p.chapter_id
+     WHERE 1=1${where}`;
+
+  const total = q.get(`SELECT COUNT(*) AS c ${from}`, ...params).c;
+
+  // Pagination: the shelf loads one page at a time (the UI appends more);
+  // t.id breaks ties so pages never repeat or skip a title.
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 60));
+  const page = Math.max(1, Number(req.query.page) || 1);
+
+  const order =
     req.query.sort === 'recent'
-      ? ' ORDER BY COALESCE(p.updated_at, 0) DESC, t.title COLLATE NOCASE'
+      ? ' ORDER BY COALESCE(p.updated_at, 0) DESC, t.title COLLATE NOCASE, t.id'
       : req.query.sort === 'newest'
-        ? ' ORDER BY t.added_at DESC, t.title COLLATE NOCASE'
-        : ' ORDER BY t.category, t.title COLLATE NOCASE';
+        ? ' ORDER BY t.added_at DESC, t.title COLLATE NOCASE, t.id'
+        : ' ORDER BY t.category, t.title COLLATE NOCASE, t.id';
 
-  const rows = q.all(sql, ...params).map((t) => ({
-    id: t.id,
-    category: t.category,
-    title: t.title,
-    subcat: t.subcat || null,
-    kind: t.kind,
-    chapter_count: t.chapter_count,
-    page_count: t.page_count,
-    added_at: t.added_at,
-    has_cover: !!t.cover,
-    progress: t.progress_updated
-      ? {
-          chapter_id: t.prog_chapter_id,
-          chapter_title: t.current_chapter,
-          chapter_idx: t.current_chapter_idx,
-          chapter_pages: t.chapter_pages,
-          page: t.page,
-          percent: t.percent,
-          finished: !!t.finished,
-          updated_at: t.progress_updated,
-        }
-      : null,
-  }));
-  res.json({ titles: rows });
+  const rows = q
+    .all(
+      `SELECT t.*, p.page, p.percent, p.finished, p.updated_at AS progress_updated,
+              p.chapter_id AS prog_chapter_id,
+              c.title AS current_chapter, c.idx AS current_chapter_idx, c.page_count AS chapter_pages
+         ${from}${order} LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit
+    )
+    .map((t) => ({
+      id: t.id,
+      category: t.category,
+      title: t.title,
+      subcat: t.subcat || null,
+      kind: t.kind,
+      chapter_count: t.chapter_count,
+      page_count: t.page_count,
+      added_at: t.added_at,
+      has_cover: !!t.cover,
+      genres: parseGenres(t.genres),
+      progress: t.progress_updated
+        ? {
+            chapter_id: t.prog_chapter_id,
+            chapter_title: t.current_chapter,
+            chapter_idx: t.current_chapter_idx,
+            chapter_pages: t.chapter_pages,
+            page: t.page,
+            percent: t.percent,
+            finished: !!t.finished,
+            updated_at: t.progress_updated,
+          }
+        : null,
+    }));
+
+  res.json({ titles: rows, total, page, pages: Math.ceil(total / limit), limit });
+});
+
+/** Genres present in the library (optionally one category), with counts —
+ *  feeds the shelf's genre filter. */
+app.get('/api/genres', requireAuth, (req, res) => {
+  const { category } = req.query;
+  const rows =
+    category && category !== 'all'
+      ? q.all('SELECT genres FROM titles WHERE genres IS NOT NULL AND category = ?', category)
+      : q.all('SELECT genres FROM titles WHERE genres IS NOT NULL');
+  const counts = new Map();
+  for (const r of rows) {
+    for (const g of parseGenres(r.genres)) counts.set(g, (counts.get(g) || 0) + 1);
+  }
+  res.json({
+    genres: [...counts]
+      .map(([genre, count]) => ({ genre, count }))
+      .sort((a, b) => b.count - a.count || a.genre.localeCompare(b.genre)),
+  });
+});
+
+/** Distinct categories — the shelf tabs, without loading every title. */
+app.get('/api/categories', requireAuth, (req, res) => {
+  res.json({ categories: q.all('SELECT DISTINCT category FROM titles ORDER BY category').map((r) => r.category) });
 });
 
 app.get('/api/title/:id', requireAuth, (req, res) => {

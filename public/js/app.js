@@ -6,7 +6,7 @@ const topbar = document.getElementById('topbar');
 let me = null;
 let activeReader = null;
 let categories = null; // cached category names
-const libState = { cat: 'all', status: 'all', sort: 'default', q: '' };
+const libState = { cat: 'all', status: 'all', sort: 'default', q: '', genre: '' };
 let refreshGrid = null; // set while the library page is on screen
 
 // ---------------------------------------------------------------- router
@@ -48,7 +48,9 @@ async function route() {
     view.innerHTML = '<div class="loading">Opening&hellip;</div>';
     try {
       const { openReader } = await import('./reader.js');
-      activeReader = await openReader(view, path.slice(6));
+      // ?ch=<chapter id> opens the reader at a specific chapter (the title
+      // detail page's chapter list links here)
+      activeReader = await openReader(view, path.slice(6), params.get('ch'));
       document.body.classList.add('reading');
     } catch (err) {
       view.innerHTML = `<div class="empty">Could not open this title.<br>${esc(err.message)}</div>`;
@@ -330,6 +332,7 @@ async function renderLibrary(params) {
   libState.status = params.get('status') || 'all';
   libState.sort = params.get('sort') || 'default';
   libState.q = params.get('q') || '';
+  libState.genre = params.get('genre') || '';
 
   view.innerHTML = `
     <div class="page-head">
@@ -344,6 +347,7 @@ async function renderLibrary(params) {
         <option value="reading">In progress</option>
         <option value="finished">Finished</option>
       </select>
+      <select data-genre title="Filter by genre (from metadata)"><option value="">All genres</option></select>
       <select data-sort title="Sort by">
         <option value="default">Title</option>
         <option value="recent">Recently read</option>
@@ -351,16 +355,20 @@ async function renderLibrary(params) {
       </select>
       <input type="text" placeholder="Search titles&hellip;" data-search>
       <button class="btn" data-fetchall
-        title="Download descriptions and covers (AniList / MangaDex / Open Library) for titles missing them">&#x2b07; Metadata</button>
+        title="Download descriptions, covers and genres (AniList / MangaDex / Open Library) for titles missing them">&#x2b07; Metadata</button>
     </div>
-    <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>`;
+    <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>
+    <div class="load-more" data-more hidden><button class="btn" data-morebtn>Load more</button></div>`;
 
   const tabsEl = view.querySelector('[data-tabs]');
   const statusEl = view.querySelector('[data-status]');
+  const genreEl = view.querySelector('[data-genre]');
   const sortEl = view.querySelector('[data-sort]');
   const searchEl = view.querySelector('[data-search]');
   const gridEl = view.querySelector('[data-grid]');
   const countEl = view.querySelector('[data-count]');
+  const moreEl = view.querySelector('[data-more]');
+  const moreBtn = view.querySelector('[data-morebtn]');
   const fetchAllBtn = view.querySelector('[data-fetchall]');
 
   statusEl.value = libState.status;
@@ -369,11 +377,113 @@ async function renderLibrary(params) {
 
   if (!categories) {
     try {
-      const res = await api('/api/library');
-      categories = [...new Set(res.titles.map((t) => t.category))];
+      const res = await api('/api/categories');
+      categories = res.categories || [];
     } catch {
       categories = [];
     }
+  }
+
+  // ---- pagination state: the shelf shows one page (60) and appends more ----
+  const PAGE_SIZE = 60;
+  let items = []; // titles loaded so far
+  let total = 0; // server-side total for the current filters
+  let page = 1; // last page loaded
+
+  const buildQs = () => {
+    const qs = new URLSearchParams();
+    if (libState.cat !== 'all') qs.set('category', libState.cat);
+    if (libState.status !== 'all') qs.set('status', libState.status);
+    if (libState.sort !== 'default') qs.set('sort', libState.sort);
+    if (libState.q) qs.set('q', libState.q);
+    if (libState.genre) qs.set('genre', libState.genre);
+    return qs;
+  };
+
+  const fetchPage = (p) => {
+    const qs = buildQs();
+    qs.set('page', p);
+    qs.set('limit', PAGE_SIZE);
+    return api(`/api/library?${qs}`);
+  };
+
+  const render = () => {
+    if (!document.contains(gridEl)) return;
+    countEl.textContent =
+      total > items.length
+        ? `${items.length} of ${total} title${total === 1 ? '' : 's'}`
+        : `${total} title${total === 1 ? '' : 's'}`;
+    gridEl.innerHTML = items.length
+      ? items.map(cardHTML).join('')
+      : '<div class="empty">Nothing matches these filters.</div>';
+    moreEl.hidden = items.length >= total;
+    moreBtn.textContent = `Load more (${Math.max(0, total - items.length)} left)`;
+  };
+
+  async function loadGrid(silent = false) {
+    if (!silent) gridEl.innerHTML = '<div class="loading">Loading&hellip;</div>';
+    try {
+      const res = await fetchPage(1);
+      // a live refresh may have navigated away mid-flight
+      if (!document.contains(gridEl)) return;
+      page = 1;
+      items = res.titles;
+      total = res.total;
+      render();
+    } catch (err) {
+      if (!silent) gridEl.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  moreBtn.onclick = async () => {
+    moreBtn.disabled = true;
+    try {
+      const res = await fetchPage(page + 1);
+      if (!document.contains(gridEl)) return;
+      page = res.page;
+      items.push(...res.titles);
+      total = res.total;
+      render();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      moreBtn.disabled = false;
+    }
+  };
+
+  // the live-scan handler uses this to refresh the shelf without a flicker —
+  // it re-fetches every page currently on screen, not just the first
+  refreshGrid = async (silent = false) => {
+    try {
+      const pages = Array.from({ length: Math.max(1, page) }, (_, i) => i + 1);
+      const results = await Promise.all(pages.map(fetchPage));
+      if (!document.contains(gridEl)) return;
+      items = results.flatMap((r) => r.titles);
+      total = results[0]?.total ?? total;
+      render();
+    } catch {
+      // keep showing what is already there
+    }
+  };
+
+  // ---- genre filter: populated from the metadata the shelf already has ----
+  async function loadGenres() {
+    const qs = new URLSearchParams();
+    if (libState.cat !== 'all') qs.set('category', libState.cat);
+    try {
+      const res = await api(`/api/genres?${qs}`);
+      genreEl.innerHTML = '<option value="">All genres</option>';
+      for (const g of res.genres || []) {
+        const o = document.createElement('option');
+        o.value = g.genre;
+        o.textContent = `${g.genre} (${g.count})`;
+        genreEl.appendChild(o);
+      }
+    } catch {
+      // leave the placeholder — filtering by genre just stays unavailable
+    }
+    genreEl.value = libState.genre;
+    if (genreEl.value !== libState.genre) libState.genre = ''; // stale selection
   }
 
   const renderTabs = () => {
@@ -388,36 +498,20 @@ async function renderLibrary(params) {
     for (const b of tabsEl.querySelectorAll('button')) {
       b.onclick = () => {
         libState.cat = b.dataset.cat;
+        libState.genre = ''; // genres differ per category
         renderTabs();
+        void loadGenres();
         loadGrid();
       };
     }
   };
 
-  async function loadGrid(silent = false) {
-    if (!silent) gridEl.innerHTML = '<div class="loading">Loading&hellip;</div>';
-    const qs = new URLSearchParams();
-    if (libState.cat !== 'all') qs.set('category', libState.cat);
-    if (libState.status !== 'all') qs.set('status', libState.status);
-    if (libState.sort !== 'default') qs.set('sort', libState.sort);
-    if (libState.q) qs.set('q', libState.q);
-    try {
-      const res = await api(`/api/library?${qs}`);
-      // a live refresh may have navigated away mid-flight
-      if (!document.contains(gridEl)) return;
-      countEl.textContent = `${res.titles.length} title${res.titles.length === 1 ? '' : 's'}`;
-      gridEl.innerHTML = res.titles.length
-        ? res.titles.map(cardHTML).join('')
-        : '<div class="empty">Nothing matches these filters.</div>';
-    } catch (err) {
-      if (!silent) gridEl.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
-    }
-  }
-  // the live-scan handler uses this to refresh the shelf without a flicker
-  refreshGrid = (silent) => loadGrid(silent);
-
   statusEl.onchange = () => {
     libState.status = statusEl.value;
+    loadGrid();
+  };
+  genreEl.onchange = () => {
+    libState.genre = genreEl.value;
     loadGrid();
   };
   sortEl.onchange = () => {
@@ -478,6 +572,7 @@ async function renderLibrary(params) {
   };
 
   renderTabs();
+  await loadGenres();
   await loadGrid();
 }
 
@@ -513,6 +608,13 @@ async function renderTitleDetail(id) {
           ${p?.finished ? '<span class="badge accent">&#10003; Finished</span>' : ''}
         </div>
         ${
+          t.genres?.length
+            ? `<div class="td-genres">${t.genres
+                .map((g) => `<span class="badge genre" title="Genre from metadata">${esc(g)}</span>`)
+                .join('')}</div>`
+            : ''
+        }
+        ${
           p
             ? `<div class="td-progress">
                  <div class="pbar${p.finished ? ' done' : ''}"><div style="width:${Math.min(100, Math.max(0, p.percent || 0))}%"></div></div>
@@ -542,9 +644,11 @@ async function renderTitleDetail(id) {
                      (c) =>
                        `<li>
                           <button class="ch-read${c.read ? ' on' : ''}" data-chread="${c.id}"
-      title="${c.read ? 'Mark this chapter as unread' : 'Mark this chapter as read'}">${c.read ? '&#10003;' : ''}</button>
-                          <span class="ch-title">${esc(c.title)}</span>
-                          <span class="dim">${c.page_count ? `${c.page_count} pages` : esc(c.kind)}</span>
+    title="${c.read ? 'Mark this chapter as unread' : 'Mark this chapter as read'}">${c.read ? '&#10003;' : ''}</button>
+                          <a class="ch-link" href="#/read/${t.id}?ch=${c.id}" title="Open this chapter">
+                            <span class="ch-title">${esc(c.title)}</span>
+                            <span class="dim">${c.page_count ? `${c.page_count} pages` : esc(c.kind)}</span>
+                          </a>
                         </li>`
                    )
                    .join('')}</ol>

@@ -32,10 +32,17 @@ export const config = {
   // parallel and writes are batched, so the default is 0 — raise it only if
   // you want the scan to trickle. Metadata pacing is separate (below).
   titleDelayMs: Number(process.env.TITLE_DELAY_MS ?? fileConfig.titleDelayMs ?? 0),
-  // Pause between metadata lookups (ms) — this one paces the public APIs
-  // (AniList/MangaDex/Wikipedia/…), so it keeps a polite default.
+  // Pause between metadata lookups within one worker lane (ms). The real
+  // politeness comes from the per-source rate limits in metadata.js; this is
+  // just a small stagger so lanes don't start lookups in lockstep.
   metadataDelayMs: Number(
-    process.env.METADATA_DELAY_MS ?? fileConfig.metadataDelayMs ?? 1000
+    process.env.METADATA_DELAY_MS ?? fileConfig.metadataDelayMs ?? 250
+  ),
+  // How many titles the metadata worker looks up at once. Each public API
+  // still sees its own calls spaced out (AniList, MangaDex, … rate limits).
+  metadataConcurrency: Math.min(
+    16,
+    Math.max(1, Number(process.env.METADATA_CONCURRENCY ?? fileConfig.metadataConcurrency ?? 4) || 4)
   ),
   // How many folders / cbz archives the scan works on at once. Library I/O
   // on a network mount is latency-bound, so parallelism is the speedup.

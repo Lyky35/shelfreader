@@ -25,16 +25,20 @@ No tracking, no telemetry, no DRM dance — your files, your server.
   - **Comics & manga** — page-by-page viewer for image folders and `.cbz`
     archives (click zones, keyboard arrows, touch swipe, chapter selector,
     next-page preloading).
-  - **PDF** — pdf.js rendering with fit-width / fit-height / 100% modes and a
-    page jump box.
+  - **PDF** — pdf.js rendering with fit-width / fit-height / 100% modes, a
+    page jump box, and **zoom in/out** (remembered per user, per title).
+    **Up/down keys scroll** the page; **left/right (and Space) turn it**.
   - **EPUB** — epub.js with percentage progress and resume-from-location.
   - **TXT** — plain text with scroll-position memory.
+  - In every reader, **Next on the last page carries on into the next
+    chapter** (and Prev on the first page falls back into the previous one).
 - **Metadata** — one click fills a title's description and cover from public
   APIs (Open Library & Wikipedia for books, Wikipedia / optional ComicVine
   for comics, AniList / MangaDex for manga); stored locally, so the shelf
   works offline afterwards.
 - **Title pages** — every card opens a detail page with cover, synopsis,
-  chapter list and your progress; reading starts from there.
+  chapter list and your progress; reading starts from there. **Click any
+  chapter in the list to open the reader right at it.**
 - **Mark finished / reset** per title, one click from the reader bar.
 - **Library scanner** — any top-level folder inside the library directory
   becomes a category (`Books`, `Comics`, `Manga`, `Mags`, …); below it, folders are
@@ -201,9 +205,12 @@ library. Only then:
    **SSE** (`/api/events`), so cards appear on the shelf **live** — no
    reload needed — and a "Scanning… N titles" badge shows in the top bar.
 3. **Metadata worker thread** picks up titles that still lack a synopsis
-   (unless `AUTO_METADATA=false`) and looks them up, one at a time with a
-   polite pause (`METADATA_DELAY_MS`, default **1000 ms**) so the public
-   APIs are treated kindly. Results and errors are logged (`[metadata] …`).
+   (unless `AUTO_METADATA=false`) and looks them up — **several titles in
+   flight at once** (`METADATA_CONCURRENCY`, default **4**) while each public
+   API keeps its own minimum gap between calls (AniList, MangaDex, Open
+   Library, Wikipedia are rate-limited separately, so politeness no longer
+   depends on one slow queue). Results and errors are logged
+   (`[metadata] …`).
 
 Titles that are **still being written to** — a copy or download in progress,
 anything under them touched within `STABLE_WINDOW_MS` (default **60 s**) —
@@ -226,6 +233,10 @@ the rest:
 - **Per title** — open it (cards link to a detail page) → **⬇ Fetch metadata**.
 - **Whole library** — Library → **⬇ Metadata** fetches every title missing a
   description, with live progress.
+
+Lookups also pick up **genres** (AniList's genre list, MangaDex genre tags,
+Open Library subjects), which the shelf exposes as a genre filter and the
+title detail page shows as tags.
 
 Where the data comes from (no API keys, no accounts — except optional
 ComicVine):
@@ -261,7 +272,9 @@ untouched rather than filled with something unrelated.
 ## How progress works
 
 - Progress rows are keyed by `(user, title)` and store: chapter, page,
-  overall percent, a resume hint (EPUB CFI), finished flag and timestamp.
+  overall percent, a resume hint (EPUB CFI, or the PDF page + scroll position
+  within it), finished flag and timestamp. The PDF **zoom level** is stored
+  per user, per title in the browser.
 - The reader saves automatically (debounced) as you turn pages, and flushes
   with `sendBeacon` when the tab closes.
 - Percent for multi-chapter titles is computed across all chapters, so the
@@ -288,7 +301,8 @@ Environment variables or a `config.json` in the project root (env wins):
 | `SCAN_CONCURRENCY` | `4`          | folders / cbz archives the scan works on at once (raise for network mounts; `UV_THREADPOOL_SIZE` caps it — the Docker image sets 16) |
 | `INGEST_BATCH`   | `500`          | titles written per SQLite transaction during a scan (bulk load) |
 | `TITLE_DELAY_MS` | `0`            | pause between title batches while the scan runs |
-| `METADATA_DELAY_MS` | `1000`      | pause between metadata lookups — paces the public APIs, keep it polite |
+| `METADATA_DELAY_MS` | `250`       | small stagger between metadata lookups within one worker lane (the per-API rate limits do the real pacing) |
+| `METADATA_CONCURRENCY` | `4`      | titles the metadata worker looks up at once (each API is still rate-limited separately) |
 | `STABLE_WINDOW_MS` | `60000`      | titles changed within this window count as "still being written" — skipped, then auto re-checked; `0` disables |
 | `AUTO_METADATA`  | `true`         | look up description + cover automatically for scanned titles |
 | `COMICVINE_API_KEY` | (empty)      | optional — enables ComicVine for comics lookups (free key at comicvine.gamespot.com/api) |
@@ -303,7 +317,10 @@ All `/api/*` routes except auth require the session cookie:
 
 - `POST /api/auth/register|login|logout`, `GET /api/me`
 - `GET /api/stats` — counts + continue-reading list
-- `GET /api/library?category=&status=&q=&sort=` — titles with your progress
+- `GET /api/library?category=&status=&q=&sort=&genre=&page=&limit=` — titles
+  with your progress, one page at a time (default 60; the shelf appends more)
+- `GET /api/genres?category=` — genres present in the library, with counts
+- `GET /api/categories` — the shelf tabs, without loading every title
 - `GET /api/title/:id` — title + chapters + progress
 - `PUT|POST /api/title/:id/progress` — save `{chapter_id, page, percent, location}`
 - `POST /api/title/:id/finish`, `POST /api/title/:id/reset`

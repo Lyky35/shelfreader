@@ -3,9 +3,11 @@ import { api, esc, toast } from './util.js';
 /**
  * Opens the full-screen reader for a title and hands control to the
  * format-specific module (comic / pdf / epub / txt).
+ * `chapterId` (optional) opens the reader at that chapter instead of the
+ * first one — the title detail page's chapter list links here.
  * Returns { destroy() }.
  */
-export async function openReader(view, titleId) {
+export async function openReader(view, titleId, chapterId) {
   const data = await api(`/api/title/${titleId}`);
   const { title, chapters } = data;
 
@@ -15,6 +17,13 @@ export async function openReader(view, titleId) {
     view.innerHTML = '<div class="empty">This title has no readable chapters.</div>';
     return { destroy() {} };
   }
+
+  // A specifically requested chapter (from the chapter list); unknown ids
+  // fall back to the first chapter.
+  const wanted =
+    chapterId != null && chapterId !== ''
+      ? chapters.find((c) => String(c.id) === String(chapterId))
+      : null;
 
   const root = document.createElement('div');
   root.className = 'reader';
@@ -210,7 +219,36 @@ export async function openReader(view, titleId) {
     cleanup = await mod.start(ctx);
   }
 
-  await startReader(chapters[0]);
+  /** Hand control to another chapter of the same title (the "Next" button
+   *  at the end of a chapter, or the chapter selector). The finished
+   *  chapter's saved position is flushed first so nothing is lost. */
+  async function switchChapter(chapter) {
+    if (!chapter || chapter.id === ctx.chapter?.id) return;
+    flushSave();
+    if (ctx.chapterSelect) {
+      const i = chapters.findIndex((c) => c.id === chapter.id);
+      if (i >= 0) ctx.chapterSelect.value = String(i + 1);
+    }
+    try {
+      cleanup?.();
+    } catch {
+      // ignore
+    }
+    try {
+      await startReader(chapter, true);
+      refreshChapterUI();
+    } catch (err) {
+      ctx.toast(err.message);
+    }
+  }
+
+  ctx.gotoChapter = switchChapter;
+
+  await startReader(wanted || chapters[0], !!wanted);
+  if (ctx.chapterSelect) {
+    const i = chapters.findIndex((c) => c.id === ctx.chapter.id);
+    if (i >= 0) ctx.chapterSelect.value = String(i + 1);
+  }
 
   // Book readers render one chapter per instance: for a title with several
   // book chapters (an author's books merged into one series, say), switching
@@ -219,20 +257,7 @@ export async function openReader(view, titleId) {
   // mixed series (a cbz next to an epub) restarts per chapter like the books.
   const allComic = chapters.every((c) => c.kind === 'cbz' || c.kind === 'images');
   if (ctx.chapterSelect && !allComic) {
-    ctx.chapterSelect.onchange = async () => {
-      ctx.discardSave();
-      try {
-        cleanup?.();
-      } catch {
-        // ignore
-      }
-      try {
-        await startReader(currentChapter(), true);
-        refreshChapterUI();
-      } catch (err) {
-        ctx.toast(err.message);
-      }
-    };
+    ctx.chapterSelect.onchange = () => switchChapter(currentChapter());
   }
 
   return {

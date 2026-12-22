@@ -305,6 +305,20 @@ async function main() {
     );
     console.log('  ✓ detail page chapter toggle works');
 
+    // ---- clicking a chapter in the list opens the reader at that chapter ----
+    await cdp.waitFor(`document.querySelectorAll('.td-chapters .ch-link').length > 1`, {
+      desc: 'chapter list with links',
+    });
+    await cdp.eval(`document.querySelectorAll('.td-chapters .ch-link')[1].click()`);
+    await cdp.waitFor(`document.querySelector('.comic-img') !== null`, {
+      desc: 'reader opened from chapter link',
+    });
+    await cdp.waitFor(
+      `(() => { const s = document.querySelector('select[title="Chapter"]'); return s && s.value === '2'; })()`,
+      { desc: 'opened at the clicked chapter' }
+    );
+    console.log('  ✓ chapter list: clicking a chapter opens the reader at it');
+
     // ---- loose same-named files merge into one series ----
     const merged = await cdp.eval(`(async () => {
       const lib = await (await fetch('/api/library')).json();
@@ -362,6 +376,43 @@ async function main() {
     if (pdfTotal !== '4') throw new Error(`Expected 4 PDF pages, got ${pdfTotal}`);
     await cdp.screenshot('05-pdf-reader.png');
     console.log('  ✓ pdf reader rendered (4 pages)');
+
+    // ---- PDF reader: Next on the last page carries into the next chapter ----
+    await cdp.eval(`location.hash = '#/read/${ids['Sample PDF Series']}'`);
+    await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, {
+      desc: 'pdf series canvas',
+    });
+    await cdp.waitFor(
+      `(() => { const t = document.querySelector('[data-tot]'); return t && /^[0-9]+$/.test(t.textContent); })()`,
+      { desc: 'pdf series page count' }
+    );
+    await cdp.waitFor(
+      `(() => { const c = document.querySelector('.pdf-stage canvas'); return c && c.width > 100 && c.height > 100; })()`,
+      { desc: 'pdf series page rendered' }
+    );
+    const seriesPages = await cdp.eval(`document.querySelector('[data-tot]').textContent`);
+    if (seriesPages !== '2') throw new Error(`Expected 2 pages per chapter, got ${seriesPages}`);
+    const seriesChapters = await cdp.eval(
+      `document.querySelector('select[title="Chapter"]')?.options.length || 0`
+    );
+    if (seriesChapters !== 2)
+      throw new Error(`Expected a 2-chapter PDF series, got ${seriesChapters} chapters`);
+    // page 1 → page 2 …
+    await cdp.eval(`document.querySelector('[data-next]').click()`);
+    await cdp.waitFor(`document.querySelector('[data-page-input]').value === '2'`, {
+      desc: 'pdf series on page 2',
+    });
+    // … and one more "Next" lands on the next chapter, at its first page
+    await cdp.eval(`document.querySelector('[data-next]').click()`);
+    await cdp.waitFor(
+      `(() => {
+         const s = document.querySelector('select[title="Chapter"]');
+         const p = document.querySelector('[data-page-input]');
+         return s && s.value === '2' && p && p.value === '1';
+       })()`,
+      { desc: 'carry over into the next chapter' }
+    );
+    console.log('  ✓ pdf reader: Next on the last page carries into the next chapter');
 
     // ---- EPUB reader ----
     await cdp.eval(`location.hash = '#/read/${ids['Example-Novel']}'`);

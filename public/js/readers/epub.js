@@ -30,6 +30,11 @@ export async function start(ctx) {
 
   ctx.setSub(`${title.category} · EPUB`);
 
+  // neighbour chapters: "Next" at the end of a book carries on to the next one
+  const chIdx = chapters.findIndex((c) => c.id === chapter.id);
+  const nextChapter = chIdx >= 0 && chIdx < chapters.length - 1 ? chapters[chIdx + 1] : null;
+  const prevChapter = chIdx > 0 ? chapters[chIdx - 1] : null;
+
   const book = ePub(`/api/chapter/${chapter.id}/file`, { openAs: 'epub' });
   const rendition = book.renderTo(holder, {
     width: '100%',
@@ -40,6 +45,8 @@ export async function start(ctx) {
 
   let cfi = null;
   let lastSection = 0;
+  let atStart = false;
+  let atEnd = false;
 
   function fallbackPercent() {
     const total = book.spine?.length || 1;
@@ -61,6 +68,10 @@ export async function start(ctx) {
   function onRelocation(loc) {
     cfi = loc?.start?.cfi || cfi;
     if (typeof loc?.start?.index === 'number') lastSection = loc.start.index;
+    if (typeof loc?.atEnd === 'boolean') atEnd = loc.atEnd;
+    if (typeof loc?.atStart === 'boolean') atStart = loc.atStart;
+    prevBtn.disabled = atStart && !prevChapter;
+    nextBtn.disabled = atEnd && !nextChapter;
     const pct = currentPercent();
     ctx.setProgress(pct);
     locEl.textContent = `${Math.round(pct)}%`;
@@ -110,17 +121,29 @@ export async function start(ctx) {
       // percentage stays section-based
     });
 
-  prevBtn.onclick = () => rendition.prev();
-  nextBtn.onclick = () => rendition.next();
+  /** Page forward — at the end of the book, carry on into the next chapter. */
+  function nextPage() {
+    if (atEnd && nextChapter) return ctx.gotoChapter(nextChapter);
+    return rendition.next();
+  }
+
+  /** Page back — at the start of the book, fall back into the previous chapter. */
+  function prevPage() {
+    if (atStart && prevChapter) return ctx.gotoChapter(prevChapter);
+    return rendition.prev();
+  }
+
+  prevBtn.onclick = prevPage;
+  nextBtn.onclick = nextPage;
 
   const onKey = (e) => {
     if (e.target instanceof Element && e.target.matches('input, select, textarea')) return;
     if (e.key === 'ArrowRight' || e.key === 'PageDown') {
       e.preventDefault();
-      rendition.next();
+      nextPage();
     } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
       e.preventDefault();
-      rendition.prev();
+      prevPage();
     }
   };
   window.addEventListener('keydown', onKey);

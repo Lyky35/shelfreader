@@ -316,6 +316,28 @@ function main() {
     done('Books/Sample Standalone Book/ (book beats stray cover image)');
   }
 
+  // 3c2. Two-chapter PDF series: two loose PDFs sharing a name stem merge
+  //     into one series — the fixture for "Next" carrying on into the next
+  //     chapter at the end of a PDF.
+  const pdfSeries = path.join(books, 'Sample PDF Series');
+  if (FORCE && exists(pdfSeries)) fs.rmSync(pdfSeries, { recursive: true, force: true });
+  if (exists(pdfSeries)) skip('Books/Sample PDF Series/');
+  else {
+    fs.mkdirSync(pdfSeries, { recursive: true });
+    for (const n of ['01', '02']) {
+      const dir = path.join(tmpPages, `pdf-series-${n}`);
+      makePages(dir, 2, `Sample PDF Series ${n}`);
+      const files = fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith('.png'))
+        .sort()
+        .map((f) => `"${path.join(dir, f)}"`)
+        .join(' ');
+      sh(`magick ${files} "${path.join(pdfSeries, `Sample PDF Series ${n}.pdf`)}"`);
+    }
+    done('Books/Sample PDF Series/ (2 loose PDF books → one 2-chapter series)');
+  }
+
   // 3d. Narrow stem folds into the broad one: a "Volume I/II" pair seeds a
   //     narrow stem, but every file belongs to the one "Sample Philosopher"
   //     collection — one series, not a fold-back to standalone titles.

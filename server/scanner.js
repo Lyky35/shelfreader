@@ -18,6 +18,32 @@ const nat = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity
 const ext = (name) => path.extname(name).toLowerCase();
 const base = (name) => path.basename(name, path.extname(name));
 
+/**
+ * The number a chapter's sort key carries: the first number run in the name
+ * with parenthesised tails removed ("One-Punch Man v01 (2014) (1r0n)" -> 1,
+ * "One-Punch Man 161 (2022)" -> 161). Null when there is none.
+ */
+function stemNumber(name) {
+  const stripped = String(name).replace(/\([^)]*\)|\[[^\]]*\]/g, ' ');
+  const m = stripped.match(/\d+(?:\.\d+)?/);
+  return m ? parseFloat(m[0]) : null;
+}
+
+/**
+ * Reading order for chapters inside a folder: numbered entries first in
+ * numeric order — so a mixed volume/chapter folder lists "… v01 … v32"
+ * before "… 161 … 218" (the volumes collect the early chapters), and "002"
+ * beats "010" — then unnumbered entries alphabetically.
+ */
+function chapterOrder(a, b) {
+  const na = stemNumber(a);
+  const nb = stemNumber(b);
+  if (na !== null && nb !== null && na !== nb) return na - nb;
+  if (na !== null && nb === null) return -1;
+  if (na === null && nb !== null) return 1;
+  return nat(a, b);
+}
+
 /** Paths in the DB are library-relative so the database keeps working when
  *  the library is mounted somewhere else (host path vs container path). */
 const relPath = (abs) => path.relative(config.libraryDir, abs);
@@ -130,6 +156,10 @@ async function contentImagesAsync(dir) {
 const CHAPTERISH =
   /^(?:ch(?:apter)?|vol(?:ume)?|ep(?:isode)?|pt|part|no|nr)?[\s._#-]*\d+(?:\.\d+)?$/i;
 const isChapterName = (n) => CHAPTERISH.test(n.trim());
+
+/** File stems too vague to title a lone book: "01", "book", "final", "Readme". */
+const JUNK_STEM =
+  /^(?:\d+(?:\.\d+)?|book|books|document|documents?|doc|docs|final|scan|scanned|copy|untitled|new|read.?me|volume|vol|cover|image|images|photo|photos|folder|\w{1,2})$/i;
 
 /** Sorted image entry names inside a .cbz (sync whole-file read — reader path
  *  and fallback for archives the directory-only parse cannot trust). */
@@ -244,7 +274,7 @@ async function scanFolderChaptersAsync(dir, entries, subdirImages) {
         });
       }
     }
-    candidates.sort((a, b) => nat(a.sortKey, b.sortKey));
+    candidates.sort((a, b) => chapterOrder(a.sortKey, b.sortKey));
     return candidates.map((c) => c.chapter);
   }
 
@@ -350,7 +380,7 @@ async function mergedSeriesAsync(dir, stem, files, category, subcat) {
         pageCount: kind === 'cbz' ? (await zipImageNamesAsync(fullPath)).length : null,
       };
     })
-  ).sort((a, b) => nat(base(a.title), base(b.title)));
+  ).sort((a, b) => chapterOrder(a.title, b.title));
   const kinds = new Set(chapters.map((c) => c.kind));
   // same kind rules as folderTitleAsync: cbz/image chapters make it a "folder"
   // series; a title whose chapters are all one book format keeps that kind
@@ -437,21 +467,39 @@ async function groupLooseFilesAsync(dir, looseEntries, category, subcat) {
   }
 
   const merged = [...buckets].map(([stem, files]) => ({ stem, files }));
-  if (merged.length !== 1) return mapLimit(sorted, standalone);
-  const g = merged[0];
-  // A same-named format pair (X.epub + X.pdf) never seeds a series, but when
-  // one copy already rides along in the merged series the other one belongs
-  // there too — not as a stray standalone title next to its own twin.
-  const inSeries = new Set(g.files);
-  const seriesBases = new Set(g.files.map((e) => base(e.name)));
-  for (const e of sorted) {
-    if (!inSeries.has(e) && seriesBases.has(base(e.name))) {
-      inSeries.add(e);
-      g.files.push(e);
+
+  // A run of plainly-numbered files ("001", "002", …) is one collection even
+  // though the names share no words to group on. It joins the folder's stem
+  // series when there is exactly one, or becomes the merged series under the
+  // folder's own name when there is none (or several) — instead of every
+  // number becoming a standalone title of its own.
+  const isNumbered = (e) => /^\d+(?:\.\d+)?$/.test(base(e.name));
+  const numbered = sorted.filter(isNumbered);
+
+  if (merged.length === 1 || numbered.length >= 2) {
+    const g = merged.length === 1 ? merged[0] : { stem: path.basename(dir), files: [] };
+    const have = new Set(g.files);
+    for (const e of numbered) {
+      if (!have.has(e)) {
+        have.add(e);
+        g.files.push(e);
+      }
     }
+    // A same-named format pair (X.epub + X.pdf) never seeds a series, but when
+    // one copy already rides along in the merged series the other one belongs
+    // there too — not as a stray standalone title next to its own twin.
+    const seriesBases = new Set(g.files.map((e) => base(e.name)));
+    for (const e of sorted) {
+      if (!have.has(e) && seriesBases.has(base(e.name))) {
+        have.add(e);
+        g.files.push(e);
+      }
+    }
+    const rest = sorted.filter((e) => !have.has(e));
+    return [await mergedSeriesAsync(dir, g.stem, g.files, category, subcat), ...(await mapLimit(rest, standalone))];
   }
-  const rest = sorted.filter((e) => !inSeries.has(e));
-  return [await mergedSeriesAsync(dir, g.stem, g.files, category, subcat), ...(await mapLimit(rest, standalone))];
+
+  return mapLimit(sorted, standalone);
 }
 
 /**
@@ -502,11 +550,18 @@ async function folderTitleAsync(dir, category, subcat) {
   );
   if (nonImageSubdirs.length && hasLooseBooks) return null;
 
-  const kind =
-    chapters.length === 1 && BOOK_KINDS.has(chapters[0].kind) ? chapters[0].kind : 'folder';
+  const loneBook = chapters.length === 1 && BOOK_KINDS.has(chapters[0].kind);
+  const kind = loneBook ? chapters[0].kind : 'folder';
+  // A lone book is titled after the book itself: the folder is usually just a
+  // shelf label ("PDF", "Documents", a download dump), while the file name is
+  // what people search by. A file name that says nothing ("01", "book") falls
+  // back to the folder's name.
+  const stem = loneBook ? chapters[0].title : '';
+  const title =
+    loneBook && stem.length >= 3 && !JUNK_STEM.test(stem) ? stem : path.basename(dir);
   return {
     category,
-    title: path.basename(dir),
+    title,
     fullPath: dir,
     kind: chapters.some((c) => c.kind === 'images' || c.kind === 'cbz') ? 'folder' : kind,
     cover: await folderCoverAsync(dir),
@@ -815,6 +870,27 @@ function migrateProgressFrom(old, category) {
             old.id
           );
           if (t) return { title_id: t.id, idx: 1, chapter_count: t.chapter_count };
+        }
+        return null;
+      })() ||
+      // Loose files merged into a series (numbered runs, shared stems): the
+      // old standalone's chapter now lives inside another title's chapter
+      // list even though no title sits at the file's own path any more.
+      (() => {
+        for (const oc of q.all('SELECT path FROM chapters WHERE title_id = ?', old.id)) {
+          const abs = path.resolve(config.libraryDir, oc.path);
+          const row = q.get(
+            `SELECT c.title_id, t.chapter_count
+               FROM chapters c JOIN titles t ON t.id = c.title_id
+              WHERE c.path IN (?, ?, ?) AND c.title_id != ?
+              LIMIT 1`,
+            category,
+            oc.path,
+            abs,
+            relPath(abs),
+            old.id
+          );
+          if (row) return { title_id: row.title_id, idx: 1, chapter_count: row.chapter_count };
         }
         return null;
       })();

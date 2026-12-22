@@ -47,6 +47,7 @@ db.exec(`
     meta_source   TEXT,                      -- which service the metadata came from
     meta_ref      TEXT,                      -- id of the matched entry on that service
     meta_fetched_at INTEGER,
+    genres        TEXT,                      -- JSON array of genre tags from the metadata source
     UNIQUE(category, path)
   );
 
@@ -272,6 +273,9 @@ if (!titleCols.includes('description')) {
   db.exec('ALTER TABLE titles ADD COLUMN meta_source TEXT');
   db.exec('ALTER TABLE titles ADD COLUMN meta_ref TEXT');
   db.exec('ALTER TABLE titles ADD COLUMN meta_fetched_at INTEGER');
+}
+if (!titleCols.includes('genres')) {
+  db.exec('ALTER TABLE titles ADD COLUMN genres TEXT');
 }
 const progressCols = db.prepare('PRAGMA table_info(progress)').all().map((c) => c.name);
 if (!progressCols.includes('chapters_read')) {

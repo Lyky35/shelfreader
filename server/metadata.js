@@ -22,7 +22,8 @@ import { q } from './db.js';
  * titles the book/comic databases don't know still get a synopsis.
  */
 
-const UA = 'Shelfreader/1.0 (self-hosted; personal use)';
+const UA =
+  'Shelfreader/1.1 (self-hosted book/comic/manga reader; https://github.com/Lyky35/shelfreader)';
 const TIMEOUT = 15000;
 const BOOK_KINDS = new Set(['pdf', 'epub', 'txt']);
 
@@ -68,6 +69,20 @@ function pickBest(query, results) {
 /** Title as stored, with separator runs turned into spaces, as a retry query. */
 const spacedTitle = (t) => t.replace(/[-_.]+/g, ' ').replace(/\s+/g, ' ').trim();
 
+/**
+ * Title with the noise a scanlation/dump leaves behind removed — parenthetical
+ * tails, volume/chapter markers — which is what the databases actually index:
+ * "Kaiju No. 8 - B-Side v01 (2025) (Digital) (1r0n)" -> "Kaiju No 8 B-Side".
+ */
+function cleanTitle(t) {
+  return String(t || '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(?:v\d+|vol\.?\s*\d+|ch(?:apter)?\.?\s*\d+|ep\.?\s*\d+|#\d+)\b.*$/i, '')
+    .replace(/[-_.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** AniList/MangaDex descriptions can carry HTML; keep the text only. */
 function stripHtml(s) {
   return String(s || '')
@@ -85,20 +100,56 @@ function stripHtml(s) {
     .trim();
 }
 
-async function fetchJson(url, opts = {}) {
+async function fetchJson(url, opts = {}, attempt = 0) {
   const res = await fetch(url, {
     ...opts,
     headers: { 'User-Agent': UA, Accept: 'application/json', ...(opts.headers || {}) },
     signal: AbortSignal.timeout(TIMEOUT),
   });
+  // A 429 means "slow down", not "give up": wait and try once more before
+  // falling through to the next source — the Wikipedia fallback especially
+  // should not be lost to a momentary burst.
+  if (res.status === 429 && attempt < 1) {
+    await new Promise((r) => setTimeout(r, 2500));
+    return fetchJson(url, opts, attempt + 1);
+  }
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return res.json();
+}
+
+// ---------------------------------------------------------------- rate limits
+
+/**
+ * Per-source token buckets: the minimum gap between two calls to one API,
+ * shared across every concurrent lookup running in this worker. Politeness
+ * no longer depends on one slow queue — several titles are fetched at once
+ * (METADATA_CONCURRENCY), but each public service still sees its own calls
+ * spaced out: AniList stays under its 90 req/min, MangaDex under 5 req/s.
+ */
+const SOURCE_MIN_GAP_MS = {
+  anilist: 700,
+  mangadex: 300,
+  openlibrary: 200,
+  wikipedia: 1000, // their API throttles aggressive anonymous clients hard
+  comicvine: 1100,
+};
+
+const buckets = new Map(); // source -> { last }
+
+async function gate(source) {
+  const gap = SOURCE_MIN_GAP_MS[source] ?? 250;
+  const b = buckets.get(source) || { last: 0 };
+  const wait = b.last + gap - Date.now();
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  b.last = Date.now();
+  buckets.set(source, b);
 }
 
 // ---------------------------------------------------------------- sources
 
 /** AniList GraphQL (manga). Returns one scored result set. */
 async function searchAnilist(query) {
+  await gate('anilist');
   const data = await fetchJson('https://graphql.anilist.co', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -110,6 +161,7 @@ async function searchAnilist(query) {
             title { romaji english native }
             description(asHtml: false)
             coverImage { extraLarge large }
+            genres
           }
         }
       }`,
@@ -122,6 +174,7 @@ async function searchAnilist(query) {
     otherTitles: [m.title?.romaji, m.title?.native].filter(Boolean),
     description: stripHtml(m.description) || null,
     coverUrl: m.coverImage?.extraLarge || m.coverImage?.large || null,
+    genres: Array.isArray(m.genres) ? m.genres : [],
     source: 'anilist',
     ref: String(m.id),
   }));
@@ -136,6 +189,7 @@ async function searchAnilist(query) {
 
 /** MangaDex search (manga). Cover host is covers.mangadex.org. */
 async function searchMangaDex(query) {
+  await gate('mangadex');
   const data = await fetchJson(
     `https://api.mangadex.org/manga?title=${encodeURIComponent(query)}&limit=25&includes[]=cover_art`
   );
@@ -151,6 +205,10 @@ async function searchMangaDex(query) {
         coverRel?.attributes?.fileName && coverRel.id
           ? `https://covers.mangadex.org/cover/${coverRel.id}/${coverRel.attributes.fileName}`
           : null,
+      genres: (m.attributes?.tags || [])
+        .filter((t) => t.type === 'genre')
+        .map((t) => t.attributes?.name?.en)
+        .filter(Boolean),
       source: 'mangadex',
       ref: String(m.id),
     };
@@ -162,16 +220,26 @@ async function searchMangaDex(query) {
   return results[0]?.score > 0 ? results[0] : null;
 }
 
+/** Open Library subject tags that are library plumbing, not genres. */
+const OL_SUBJECT_NOISE =
+  /^(overdrive|protected day|large type books|in library|authors|first books|this is for|condition description|my reading|check marks|please send|accessible book|bookshare|no print|open library|staff picks|reading level|young adult|childrens|juvenile|science fiction and fantasy|fiction|general)/i;
+
 /** Open Library search (books). Two steps: search, then the work's JSON. */
 async function searchOpenLibrary(query) {
+  await gate('openlibrary');
   const data = await fetchJson(
-    `https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=20&fields=key,title,cover_i`
+    `https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=20&fields=key,title,cover_i,subjects`
   );
   const docs = (data?.docs || []).map((d) => ({
     matchTitle: d.title || '',
     otherTitles: [],
     key: d.key,
     coverId: d.cover_i || null,
+    // subjects are the book-world's genres — keep the readable ones
+    genres: (Array.isArray(d.subjects) ? d.subjects : [])
+      .map((s) => (typeof s === 'string' ? s : s?.name))
+      .filter((s) => typeof s === 'string' && s.length <= 40 && !OL_SUBJECT_NOISE.test(s))
+      .slice(0, 6),
     score: matchScore(query, d.title || ''),
   }));
   docs.sort((a, b) => b.score - a.score);
@@ -196,6 +264,7 @@ async function searchOpenLibrary(query) {
     otherTitles: [],
     description,
     coverUrl: withCover.coverId ? `https://covers.openlibrary.org/b/id/${withCover.coverId}-L.jpg` : null,
+    genres: withCover.genres?.length ? withCover.genres : best.genres || [],
     source: 'openlibrary',
     ref: best.key,
     score: best.score,
@@ -208,6 +277,7 @@ async function searchOpenLibrary(query) {
  * works as a cover.
  */
 async function searchComicVine(query) {
+  await gate('comicvine');
   const data = await fetchJson(
     `https://comicvine.gamespot.com/api/search/?api_key=${encodeURIComponent(config.comicvineApiKey)}` +
       `&format=json&resources=volume&query=${encodeURIComponent(query)}`
@@ -236,6 +306,7 @@ async function searchComicVine(query) {
  * description of the subject. No key needed.
  */
 async function searchWikipedia(query) {
+  await gate('wikipedia');
   const search = await fetchJson(
     `https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2` +
       `&list=search&srsearch=${encodeURIComponent(query)}&srlimit=8`
@@ -346,7 +417,11 @@ export async function fetchMetadata(titleId) {
   const t = q.get('SELECT * FROM titles WHERE id = ?', Number(titleId));
   if (!t) throw new Error('Title not found.');
 
-  const queries = [t.title, spacedTitle(t.title)].filter(Boolean);
+  // Try the title as stored first, then progressively cleaner forms — dump
+  // filenames and scanlation tags defeat exact search otherwise.
+  const queries = [...new Set([t.title, spacedTitle(t.title), cleanTitle(t.title)])].filter(
+    Boolean
+  );
 
   const candidates = [];
   for (const search of sourcesFor(t)) {
@@ -375,12 +450,20 @@ export async function fetchMetadata(titleId) {
     }
   }
 
+  // Genres: the match's own tags win; keep whatever an earlier fetch stored
+  // when this one found none, so a re-fetch never erases the shelf's genres.
+  const foundGenres =
+    candidates[0].genres?.length ? candidates[0].genres : candidates.find((c) => c.genres?.length)?.genres;
+  let genresJson = t.genres || null;
+  if (foundGenres?.length) genresJson = JSON.stringify(foundGenres.slice(0, 8));
+
   q.run(
-    'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=? WHERE id=?',
+    'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=?, genres=? WHERE id=?',
     description,
     source,
     candidates[0].ref,
     Date.now(),
+    genresJson,
     t.id
   );
 
@@ -395,5 +478,6 @@ export async function fetchMetadata(titleId) {
     has_cover: !!coverSpec,
     meta_source: source,
     matched: candidates[0].matchTitle,
+    genres: genresJson ? JSON.parse(genresJson) : [],
   };
 }

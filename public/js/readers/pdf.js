@@ -1,4 +1,4 @@
-import { esc } from '../util.js';
+import { api } from '../util.js';
 
 let pdfjsLibPromise = null;
 function loadPdfJs() {
@@ -11,7 +11,14 @@ function loadPdfJs() {
   return pdfjsLibPromise;
 }
 
-/** PDF reader (pdf.js). Remembers the current page per user. */
+// ---- zoom: remembered per user, per title ----
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 4;
+const ZOOM_STEP = 1.25;
+
+/** PDF reader (pdf.js). Remembers the current page (and position within the
+ *  page) per user, and the zoom level per user per title. Up/down keys
+ *  scroll inside the page; left/right (and Space) turn the page. */
 export async function start(ctx) {
   const { title, chapters, stage, foot, extra, save } = ctx;
   const chapter = ctx.chapter || chapters[0];
@@ -20,12 +27,22 @@ export async function start(ctx) {
     <div class="pdf-stage" data-scroll>
       <canvas data-canvas></canvas>
     </div>`;
-  extra.innerHTML = `
-    <select data-fit title="Page fit">
-      <option value="width">Fit width</option>
-      <option value="height">Fit height</option>
-      <option value="page">100%</option>
-    </select>`;
+  // The reader bar's extra slot may already hold the chapter selector —
+  // insert (and later remove) our controls instead of replacing the slot.
+  extra.querySelector('[data-pdfzoom]')?.remove();
+  extra.insertAdjacentHTML(
+    'afterbegin',
+    `<span data-pdfzoom style="display:inline-flex;align-items:center;gap:6px;">
+      <button class="btn small" data-zoom-out title="Zoom out">&minus;</button>
+      <span class="zoomind" data-zoomind>100%</span>
+      <button class="btn small" data-zoom-in title="Zoom in">+</button>
+      <select data-fit title="Page fit">
+        <option value="width">Fit width</option>
+        <option value="height">Fit height</option>
+        <option value="page">100%</option>
+      </select>
+    </span>`
+  );
   foot.innerHTML = `
     <button class="btn" data-prev>&larr; Prev</button>
     <div class="pageind">
@@ -37,6 +54,9 @@ export async function start(ctx) {
   const canvas = stage.querySelector('[data-canvas]');
   const c2d = canvas.getContext('2d');
   const fitEl = extra.querySelector('[data-fit]');
+  const zoomInd = extra.querySelector('[data-zoomind]');
+  const zoomInBtn = extra.querySelector('[data-zoom-in]');
+  const zoomOutBtn = extra.querySelector('[data-zoom-out]');
   const pageInput = foot.querySelector('[data-page-input]');
   const totEl = foot.querySelector('[data-tot]');
   const prevBtn = foot.querySelector('[data-prev]');
@@ -46,21 +66,73 @@ export async function start(ctx) {
 
   ctx.setSub(`${title.category} · PDF`);
 
+  // ---- restore this user's zoom for this title ----
+  let userName = '';
+  try {
+    userName = (await api('/api/me')).user?.username || '';
+  } catch {
+    // not fatal — fall back to a shared key
+  }
+  const zoomKey = `shelfreader.pdfzoom.${userName || 'anon'}.${title.id}`;
+  let zoom = 1;
+  try {
+    const saved = parseFloat(localStorage.getItem(zoomKey));
+    if (Number.isFinite(saved)) zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, saved));
+  } catch {
+    // private mode / storage blocked — zoom just won't persist
+  }
+  const rememberZoom = () => {
+    try {
+      localStorage.setItem(zoomKey, String(zoom));
+    } catch {
+      // ignore
+    }
+    zoomInd.textContent = `${Math.round(zoom * 100)}%`;
+    zoomInBtn.disabled = zoom >= ZOOM_MAX;
+    zoomOutBtn.disabled = zoom <= ZOOM_MIN;
+  };
+  rememberZoom();
+
   const doc = await pdfjs.getDocument({ url: `/api/chapter/${chapter.id}/file` }).promise;
   const numPages = doc.numPages;
   totEl.textContent = String(numPages);
   pageInput.max = String(numPages);
 
+  // neighbour chapters: "Next" on the last page carries on to the next one
+  const chIdx = chapters.findIndex((c) => c.id === chapter.id);
+  const nextChapter = chIdx >= 0 && chIdx < chapters.length - 1 ? chapters[chIdx + 1] : null;
+  const prevChapter = chIdx > 0 ? chapters[chIdx - 1] : null;
+
   let page = 1;
+  let viewFrac = 0; // how far down the current page we've scrolled, 0..1
   let renderTask = null;
 
   const prog = title.progress;
   // only resume when the saved position belongs to this chapter
   const resumeHere = prog && (chapters.length === 1 || prog.chapter_id === chapter.id);
-  if (resumeHere && prog.page) page = Math.min(numPages, Math.max(1, prog.page));
+  if (resumeHere) {
+    // location carries the scroll position within the page ("page:5,0.42")
+    const m = String(prog.location || '').match(/^page:(\d+)(?:,([\d.]+))?$/);
+    if (m) {
+      page = Math.min(numPages, Math.max(1, Number(m[1])));
+      viewFrac = Math.min(1, Math.max(0, Number(m[2]) || 0));
+    } else if (prog.page) {
+      page = Math.min(numPages, Math.max(1, prog.page));
+    }
+  }
 
   function percent() {
-    return (page / numPages) * 100;
+    return ((page - 1 + viewFrac) / numPages) * 100;
+  }
+
+  function scrollFrac() {
+    const max = scrollEl.scrollHeight - scrollEl.clientHeight;
+    return max > 0 ? Math.min(1, Math.max(0, scrollEl.scrollTop / max)) : 0;
+  }
+
+  function applyScrollFrac(f) {
+    const max = scrollEl.scrollHeight - scrollEl.clientHeight;
+    scrollEl.scrollTop = max > 0 ? f * max : 0;
   }
 
   async function renderPage(n) {
@@ -68,17 +140,18 @@ export async function start(ctx) {
     const base = pdfPage.getViewport({ scale: 1 });
     const availW = Math.max(200, scrollEl.clientWidth - 24);
     const availH = Math.max(200, scrollEl.clientHeight - 24);
-    let scale;
+    let fitScale;
     switch (fitEl.value) {
       case 'height':
-        scale = availH / base.height;
+        fitScale = availH / base.height;
         break;
       case 'page':
-        scale = 1;
+        fitScale = 1;
         break;
       default:
-        scale = availW / base.width;
+        fitScale = availW / base.width;
     }
+    const scale = fitScale * zoom;
     const dpr = window.devicePixelRatio || 1;
     const viewport = pdfPage.getViewport({ scale: scale * dpr });
     canvas.width = Math.ceil(viewport.width);
@@ -96,43 +169,104 @@ export async function start(ctx) {
     await renderTask.promise.catch(() => {});
   }
 
+  function persist() {
+    save({
+      chapter_id: chapter.id,
+      page,
+      percent: percent(),
+      location: `page:${page},${viewFrac.toFixed(3)}`,
+    });
+  }
+
   async function show() {
     pageInput.value = String(page);
-    prevBtn.disabled = page <= 1;
-    nextBtn.disabled = page >= numPages;
+    prevBtn.disabled = page <= 1 && !prevChapter;
+    nextBtn.disabled = page >= numPages && !nextChapter;
     ctx.setProgress(percent());
-    scrollEl.scrollTop = 0;
     await renderPage(page);
-    save({ chapter_id: chapter.id, page, percent: percent(), location: `page:${page}` });
+    applyScrollFrac(viewFrac); // resume position within the page
+    persist();
+  }
+
+  /** Re-render the current page keeping the reader's place on the page. */
+  async function rerender() {
+    const f = scrollFrac();
+    await renderPage(page);
+    applyScrollFrac(f);
   }
 
   async function goto(n) {
     const target = Math.min(numPages, Math.max(1, n));
     if (target === page && canvas.width) return;
     page = target;
+    viewFrac = 0;
+    scrollEl.scrollTop = 0;
     await show();
   }
 
-  prevBtn.onclick = () => goto(page - 1);
-  nextBtn.onclick = () => goto(page + 1);
+  /** Page forward — past the last page, carry on into the next chapter. */
+  function nextPage() {
+    if (page < numPages) return goto(page + 1);
+    if (nextChapter) return ctx.gotoChapter(nextChapter);
+  }
+
+  /** Page back — before the first page, fall back into the previous chapter. */
+  function prevPage() {
+    if (page > 1) return goto(page - 1);
+    if (prevChapter) return ctx.gotoChapter(prevChapter);
+  }
+
+  prevBtn.onclick = prevPage;
+  nextBtn.onclick = nextPage;
   pageInput.onchange = () => goto(Number(pageInput.value) || 1);
-  fitEl.onchange = () => renderPage(page);
+  fitEl.onchange = rerender;
+
+  const setZoom = (z) => {
+    zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+    rememberZoom();
+    void rerender();
+  };
+  zoomInBtn.onclick = () => setZoom(zoom * ZOOM_STEP);
+  zoomOutBtn.onclick = () => setZoom(zoom / ZOOM_STEP);
+
+  // ---- scroll position feeds progress (zoomed pages can be taller
+  //      than the viewport, so "where am I" lives inside the page too) ----
+  let scrollTimer = null;
+  const onScroll = () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      viewFrac = scrollFrac();
+      ctx.setProgress(percent());
+      persist();
+    }, 350);
+  };
+  scrollEl.addEventListener('scroll', onScroll);
 
   const onKey = (e) => {
     if (e.target instanceof Element && e.target.matches('input, select, textarea')) return;
     switch (e.key) {
       case 'ArrowRight':
-      case 'ArrowDown':
       case ' ':
       case 'PageDown':
         e.preventDefault();
-        goto(page + 1);
+        nextPage();
         break;
       case 'ArrowLeft':
       case 'PageUp':
         e.preventDefault();
-        goto(page - 1);
+        prevPage();
         break;
+      case 'ArrowDown':
+      case 'ArrowUp': {
+        // up/down scroll inside the page — they never turn the page
+        e.preventDefault();
+        const amount = Math.max(60, Math.round(scrollEl.clientHeight * 0.6));
+        scrollEl.scrollBy({
+          top: e.key === 'ArrowDown' ? amount : -amount,
+          behavior: 'smooth',
+        });
+        break;
+      }
       case 'Home':
         e.preventDefault();
         goto(1);
@@ -148,7 +282,7 @@ export async function start(ctx) {
   let resizeTimer = null;
   const onResize = () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => renderPage(page), 200);
+    resizeTimer = setTimeout(rerender, 200);
   };
   window.addEventListener('resize', onResize);
 
@@ -157,7 +291,10 @@ export async function start(ctx) {
   return () => {
     window.removeEventListener('keydown', onKey);
     window.removeEventListener('resize', onResize);
+    scrollEl.removeEventListener('scroll', onScroll);
+    extra.querySelector('[data-pdfzoom]')?.remove();
     clearTimeout(resizeTimer);
+    clearTimeout(scrollTimer);
     if (renderTask) {
       try {
         renderTask.cancel();
