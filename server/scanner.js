@@ -216,6 +216,120 @@ function singleFileTitle(dir, entry) {
   };
 }
 
+/** Trailing volume-ish word stripped from a stem: "… Fairy Tales Vol" → "… Fairy Tales". */
+const VOL_TAIL = /\s+(?:vol(?:ume)?|pt|part|issue|nr|no)\.?$/i;
+
+/**
+ * The name stem two filenames (without extension) share, or null when they
+ * do not share a meaningful prefix. "One-Punch Man 161 (2022)" and
+ * "One-Punch Man 162 (2022)" share "One-Punch Man"; "The Matrix" and "The
+ * Hobbit" share nothing usable — a bare "The" is too generic to group on.
+ */
+function pairStem(a, b) {
+  let i = 0;
+  const n = Math.min(a.length, b.length);
+  while (i < n && a[i] === b[i]) i++;
+  const lcp = a.slice(0, i);
+  const sp = lcp.lastIndexOf(' ');
+  if (sp < 0) return null; // no full shared word — too weak to group on
+  let stem = lcp.slice(0, sp).replace(VOL_TAIL, '');
+  stem = stem.replace(/[\s\-–—_(\[]+$/, '');
+  if (!stem) return null;
+  if (stem.split(/\s+/).length < 2 && stem.length < 5) return null;
+  return stem;
+}
+
+/** Does `fileName` start with `stem` at a word boundary ("One-Punch Mansion" is not "One-Punch Man")? */
+function startsLike(fileName, stem) {
+  const b = base(fileName);
+  if (!b.startsWith(stem)) return false;
+  const next = b[stem.length];
+  return next === undefined || /[\s\d\-–—_(\[]/.test(next);
+}
+
+/**
+ * A series built from loose files that share a name stem — the folder itself
+ * could not be a series (it also holds grouping subfolders, or a stray empty
+ * one), but its "One-Punch Man 161.cbz … 251.cbz" clearly is one. The series
+ * stands for the folder (its path is the folder's), so at most one merged
+ * series is ever allowed per folder — see groupLooseFiles.
+ */
+function mergedSeries(dir, stem, files, category, subcat) {
+  const chapters = files
+    .map((e) => {
+      const fullPath = path.join(dir, e.name);
+      const kind = ext(e.name) === '.cbz' ? 'cbz' : FILE_KINDS[ext(e.name)];
+      return {
+        title: base(e.name),
+        fullPath,
+        kind,
+        pageCount: kind === 'cbz' ? listZipImages(fullPath).length : null,
+      };
+    })
+    .sort((a, b) => nat(base(a.title), base(b.title)));
+  const kinds = new Set(chapters.map((c) => c.kind));
+  // same kind rules as folderTitle: cbz/image chapters make it a "folder"
+  // series; a title whose chapters are all one book format keeps that kind
+  const [onlyKind] = kinds;
+  const titleKind =
+    kinds.size === 1 && onlyKind !== 'cbz' && onlyKind !== 'images' ? onlyKind : 'folder';
+  return {
+    category,
+    subcat: subcat || null,
+    title: stem,
+    fullPath: dir,
+    kind: titleKind,
+    cover: folderCover(dir),
+    pageCount: chapters.every((c) => c.pageCount != null)
+      ? chapters.reduce((s, c) => s + c.pageCount, 0)
+      : null,
+    chapters,
+  };
+}
+
+/**
+ * Turn the loose title files found directly in `dir` into title infos. Files
+ * that share a name stem merge into one series — but only when the folder
+ * holds exactly one such group; with several different series mixed in, or
+ * none, every file stays a standalone title (the merged series is keyed by
+ * the folder path, so two of them cannot share it).
+ */
+function groupLooseFiles(dir, looseEntries, category, subcat) {
+  if (!looseEntries.length) return [];
+  const sorted = [...looseEntries].sort((a, b) => nat(a.name, b.name));
+  const standalone = (e) => ({ ...singleFileTitle(dir, e), category, subcat: subcat || null });
+
+  // Walk the sorted files; two neighbours sharing a stem seed a group that
+  // swallows every following file starting like it.
+  const groups = []; // { stem, files }
+  let i = 0;
+  while (i < sorted.length) {
+    const stem =
+      i + 1 < sorted.length
+        ? pairStem(base(sorted[i].name), base(sorted[i + 1].name))
+        : null;
+    if (!stem) {
+      groups.push({ stem: null, files: [sorted[i]] });
+      i++;
+      continue;
+    }
+    const files = [sorted[i]];
+    let j = i + 1;
+    while (j < sorted.length && startsLike(sorted[j].name, stem)) {
+      files.push(sorted[j]);
+      j++;
+    }
+    groups.push({ stem, files });
+    i = j;
+  }
+
+  const merged = groups.filter((g) => g.stem);
+  if (merged.length !== 1) return sorted.map(standalone);
+  const g = merged[0];
+  const rest = groups.filter((x) => x !== g).flatMap((x) => x.files);
+  return [mergedSeries(dir, g.stem, g.files, category, subcat), ...rest.map(standalone)];
+}
+
 /**
  * Series info for a content directory, or null when the directory is a
  * grouping folder (or holds no readable content).
@@ -280,8 +394,10 @@ function folderTitle(dir, category, subcat) {
 /**
  * Recursively yield every title below a category directory, one at a time.
  * Grouping folders are recursed into at any depth; lone book/cbz files found
- * inside them become standalone titles. Titles are yielded as soon as they
- * are found, so the caller can write and report them incrementally.
+ * inside them become standalone titles — unless they share a name stem, in
+ * which case they merge into one series (see groupLooseFiles). Titles are
+ * yielded as soon as they are found, so the caller can write and report them
+ * incrementally.
  */
 async function* iterTitles(dir, category, subcat) {
   let entries;
@@ -291,13 +407,12 @@ async function* iterTitles(dir, category, subcat) {
     return;
   }
 
+  const loose = [];
   for (const e of entries) {
     const fullPath = path.join(dir, e.name);
 
     if (e.isFile()) {
-      if (CBZ_EXTS.has(ext(e.name)) || FILE_KINDS[ext(e.name)]) {
-        yield { ...singleFileTitle(dir, e), category, subcat: subcat || null };
-      }
+      if (CBZ_EXTS.has(ext(e.name)) || FILE_KINDS[ext(e.name)]) loose.push(e);
     } else if (e.isDirectory()) {
       const info = folderTitle(fullPath, category, subcat);
       if (info) {
@@ -306,6 +421,11 @@ async function* iterTitles(dir, category, subcat) {
         yield* iterTitles(fullPath, category, subcat ? `${subcat}/${e.name}` : e.name);
       }
     }
+  }
+
+  // Loose title files: same-named ones merge into a single series.
+  for (const info of groupLooseFiles(dir, loose, category, subcat)) {
+    yield info;
   }
 }
 
@@ -433,13 +553,140 @@ function rederiveSkipped(s) {
   } catch {
     return null; // gone
   }
-  if (st.isDirectory()) return folderTitle(s.path, s.category, s.subcat || '');
+  if (st.isDirectory()) {
+    const info = folderTitle(s.path, s.category, s.subcat || '');
+    if (info) return info;
+    // A merged loose-file series that was skipped while still being written?
+    // Regroup the folder and find the series by its title.
+    let entries;
+    try {
+      entries = fs
+        .readdirSync(s.path, { withFileTypes: true })
+        .filter((e) => !e.name.startsWith('.'));
+    } catch {
+      return null;
+    }
+    const loose = entries.filter(
+      (e) => e.isFile() && (CBZ_EXTS.has(ext(e.name)) || FILE_KINDS[ext(e.name)])
+    );
+    return (
+      groupLooseFiles(s.path, loose, s.category, s.subcat || '').find((i) => i.title === s.title) ||
+      null
+    );
+  }
   const name = path.basename(s.path);
   const e = ext(name);
   if (CBZ_EXTS.has(e) || FILE_KINDS[e]) {
     return { ...singleFileTitle(path.dirname(s.path), { name }), category: s.category, subcat: s.subcat || null };
   }
   return null; // no longer a title file
+}
+
+/**
+ * When a standalone title disappears because its file became a chapter of a
+ * surviving (merged) series — what a rescan does after files get grouped by
+ * name — carry the users' reading state over: chapter read marks, and the
+ * resume position (scaled into the series). Best effort: any problem here is
+ * swallowed, a migration must never break the scan.
+ */
+function migrateProgressFrom(old, category) {
+  try {
+    const libAbs = path.resolve(config.libraryDir, old.path);
+    const variants = [...new Set([old.path, libAbs, relPath(libAbs)])];
+    const target = q.get(
+      `SELECT c.title_id, c.idx, t.chapter_count
+         FROM chapters c JOIN titles t ON t.id = c.title_id
+        WHERE t.category = ? AND c.path IN (?, ?, ?) AND t.id != ?
+        LIMIT 1`,
+      category,
+      variants[0],
+      variants[1],
+      variants[2],
+      old.id
+    );
+    if (!target) return;
+
+    // map the old title's chapters (and their read marks) onto the new one
+    const oldIdToPath = new Map(
+      q.all('SELECT id, path FROM chapters WHERE title_id = ?', old.id).map((c) => [c.id, c.path])
+    );
+    const newChs = q.all('SELECT id, path, idx FROM chapters WHERE title_id = ?', target.title_id);
+    const pathToNewId = new Map();
+    for (const c of newChs) {
+      pathToNewId.set(c.path, c.id);
+      pathToNewId.set(path.resolve(config.libraryDir, c.path), c.id);
+    }
+    const parseRead = (json) => {
+      try {
+        const arr = JSON.parse(json || '[]');
+        return Array.isArray(arr) ? arr.map(Number).filter(Number.isFinite) : [];
+      } catch {
+        return [];
+      }
+    };
+
+    for (const p of q.all('SELECT * FROM progress WHERE title_id = ?', old.id)) {
+      const cur = q.get(
+        'SELECT * FROM progress WHERE user_id = ? AND title_id = ?',
+        p.user_id,
+        target.title_id
+      );
+
+      const mapped = [];
+      for (const oid of parseRead(p.chapters_read)) {
+        const op = oldIdToPath.get(oid);
+        const nid = op != null ? pathToNewId.get(op) : undefined;
+        if (nid != null) mapped.push(nid);
+      }
+
+      if (cur) {
+        // the series already has state for this user: keep its position,
+        // only add chapter marks the old title had
+        const merged = new Set([...parseRead(cur.chapters_read), ...mapped]);
+        const curRead = parseRead(cur.chapters_read);
+        if (merged.size !== curRead.length) {
+          q.run(
+            'UPDATE progress SET chapters_read = ?, updated_at = ? WHERE user_id = ? AND title_id = ?',
+            JSON.stringify([...merged]),
+            Date.now(),
+            p.user_id,
+            target.title_id
+          );
+        }
+        continue;
+      }
+
+      // resume position: the old chapter maps onto a chapter of the series;
+      // its percent scales into the whole-series progress
+      let chapterId = null;
+      let percent = 0;
+      const oldChPath = p.chapter_id != null ? oldIdToPath.get(Number(p.chapter_id)) : null;
+      if (oldChPath != null) {
+        const nid = pathToNewId.get(oldChPath);
+        if (nid != null) {
+          chapterId = nid;
+          const nc = newChs.find((c) => c.id === nid);
+          const total = Math.max(1, target.chapter_count || 1);
+          percent = Math.min(100, (((nc.idx - 1) + (p.percent || 0) / 100) / total) * 100);
+        }
+      }
+
+      q.run(
+        `INSERT INTO progress (user_id, title_id, chapter_id, page, percent, location, finished, chapters_read, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        p.user_id,
+        target.title_id,
+        chapterId,
+        p.page,
+        percent,
+        p.location,
+        JSON.stringify(mapped),
+        p.updated_at
+      );
+    }
+  } catch {
+    // best effort — never break the scan over a migration
+  }
 }
 
 /**
@@ -579,6 +826,9 @@ export async function* scanLibraryStream(delayMs = 0) {
     } else {
       for (const old of existing) {
         if (!keepPaths.has(old.path)) {
+          // the file may live on as a chapter of a merged series — carry the
+          // reading state over before the row goes
+          migrateProgressFrom(old, category);
           q.run('DELETE FROM titles WHERE id = ?', old.id);
           summary.removed++;
           yield { type: 'removed', id: old.id, title: old.title };

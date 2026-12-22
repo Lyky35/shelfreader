@@ -39,7 +39,9 @@ No tracking, no telemetry, no DRM dance — your files, your server.
 - **Library scanner** — any top-level folder inside the library directory
   becomes a category (`Books`, `Comics`, `Manga`, `Mags`, …); below it, folders are
   scanned **recursively at any depth**, so grouping folders like `letters/`
-  or `numbers/` are descended into. Rescan on demand with the ↻ button.
+  or `numbers/` are descended into. Loose files that share a name
+  (`One-Punch Man 161.cbz`, `…162.cbz`, …) merge into a single series.
+  Rescan on demand with the ↻ button.
 - **Background pipeline** — the site comes up first and is instantly usable;
   the scan then runs on its own worker thread (one title at a time, 1 s
   pause between them) and metadata lookups on a second one. The shelf
@@ -104,6 +106,7 @@ title's card.
 | `Books/Novel.epub`, `Books/Guide.pdf`, `Books/story.txt` | single-file books |
 | `Books/Boxed-Set/book.epub` + `cover.jpg` | folder holding one book file, with cover |
 | `Mags/Issue-2026-01.pdf`, `Mags/Wired/…` | magazines — single issues or a folder per magazine |
+| `Manga/Archival/Series 01.cbz`, `Series 02.cbz`, … | loose files sharing a name become **one series** (see below) |
 
 How series folders are told apart from grouping folders:
 
@@ -120,6 +123,15 @@ files (`letters/{A.cbz, B.cbz}`) is read as one series with those files as
 chapters — put each title in its own subfolder if you want them separate.
 And folder names listed in `GROUP_FOLDERS` (e.g. `letters,numbers`) are
 **always** groupings, whatever they contain.
+
+When a folder ends up a grouping but its loose files clearly belong together,
+they are merged **by name**: `One-Punch Man (Digital)/` holding
+`One-Punch Man 161.cbz`, `…162.cbz`, `…163.cbz` — plus a stray empty
+subfolder that forces the grouping — becomes a single series **One-Punch
+Man**, every file a chapter you can pick from the chapter selector. Reading
+progress and chapter read marks carry over when this happens. Merging only
+applies when the folder's loose files share one name stem; otherwise each
+file stays its own title.
 
 Supported page images: `jpg, jpeg, png, gif, webp, avif, bmp`.
 Archives: `.cbz` (zip). Chapters sort naturally (`Chapter-2` before
@@ -141,6 +153,11 @@ library/
 │   └── Sample-Magazine.pdf
 └── Manga/
     ├── Sample-OneShot.cbz
+    ├── Sample Grouped/
+    │   ├── Sample Grouped 01.cbz
+    │   ├── Sample Grouped 02.cbz
+    │   ├── Sample Grouped 03.cbz
+    │   └── extras/
     ├── letters/
     │   ├── Berserk/
     │   │   ├── cover.jpg

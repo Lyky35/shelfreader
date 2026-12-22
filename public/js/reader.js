@@ -189,21 +189,51 @@ export async function openReader(view, titleId) {
 
   // ---- dispatch to the format reader ----
   let mod;
-  switch (title.kind) {
-    case 'pdf':
-      mod = await import('./readers/pdf.js');
-      break;
-    case 'epub':
-      mod = await import('./readers/epub.js');
-      break;
-    case 'txt':
-      mod = await import('./readers/txt.js');
-      break;
-    default:
-      mod = await import('./readers/comic.js');
+  let cleanup;
+
+  async function startReader(chapter, explicit = false) {
+    ctx.chapter = chapter;
+    ctx.chapterExplicit = explicit;
+    switch (chapter.kind) {
+      case 'pdf':
+        mod = await import('./readers/pdf.js');
+        break;
+      case 'epub':
+        mod = await import('./readers/epub.js');
+        break;
+      case 'txt':
+        mod = await import('./readers/txt.js');
+        break;
+      default:
+        mod = await import('./readers/comic.js');
+    }
+    cleanup = await mod.start(ctx);
   }
 
-  const cleanup = await mod.start(ctx);
+  await startReader(chapters[0]);
+
+  // Book readers render one chapter per instance: for a title with several
+  // book chapters (an author's books merged into one series, say), switching
+  // chapter restarts the reader on the new one. The comic reader navigates
+  // chapters itself — but only when every chapter is comic-navigable; a
+  // mixed series (a cbz next to an epub) restarts per chapter like the books.
+  const allComic = chapters.every((c) => c.kind === 'cbz' || c.kind === 'images');
+  if (ctx.chapterSelect && !allComic) {
+    ctx.chapterSelect.onchange = async () => {
+      ctx.discardSave();
+      try {
+        cleanup?.();
+      } catch {
+        // ignore
+      }
+      try {
+        await startReader(currentChapter(), true);
+        refreshChapterUI();
+      } catch (err) {
+        ctx.toast(err.message);
+      }
+    };
+  }
 
   return {
     destroy() {

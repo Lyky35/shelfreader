@@ -3,7 +3,7 @@ import { debounce } from '../util.js';
 /** Plain text reader. Remembers scroll position as a percentage. */
 export async function start(ctx) {
   const { title, chapters, stage, save } = ctx;
-  const chapter = chapters[0];
+  const chapter = ctx.chapter || chapters[0];
 
   stage.innerHTML = `
     <div class="txt-wrap" data-scroll>
@@ -20,7 +20,8 @@ export async function start(ctx) {
   textEl.textContent = await res.text();
 
   const prog = title.progress;
-  const startPct = prog && !prog.finished ? prog.percent || 0 : 0;
+  const resumeHere = prog && (chapters.length === 1 || prog.chapter_id === chapter.id);
+  const startPct = resumeHere && !prog.finished ? prog.percent || 0 : 0;
 
   function persist() {
     const max = scrollEl.scrollHeight - scrollEl.clientHeight;

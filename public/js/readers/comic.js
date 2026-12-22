@@ -172,9 +172,16 @@ export async function start(ctx) {
   viewport.addEventListener('touchstart', onTouchStart, { passive: true });
   viewport.addEventListener('touchend', onTouchEnd, { passive: true });
 
-  // resume where the user left off
+  // resume where the user left off — unless the reader was explicitly
+  // restarted on a particular chapter (mixed-format titles switch per chapter)
   const prog = title.progress;
-  if (prog && prog.chapter_id) {
+  const explicitIdx = ctx.chapterExplicit
+    ? chapters.findIndex((c) => c.id === ctx.chapter?.id)
+    : -1;
+  if (explicitIdx >= 0) {
+    chIdx = explicitIdx;
+    page = prog && prog.chapter_id === ctx.chapter.id ? prog.page || 1 : 1;
+  } else if (prog && prog.chapter_id) {
     const i = chapters.findIndex((c) => c.id === prog.chapter_id);
     if (i >= 0) {
       chIdx = i;

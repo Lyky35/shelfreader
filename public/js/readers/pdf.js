@@ -14,7 +14,7 @@ function loadPdfJs() {
 /** PDF reader (pdf.js). Remembers the current page per user. */
 export async function start(ctx) {
   const { title, chapters, stage, foot, extra, save } = ctx;
-  const chapter = chapters[0];
+  const chapter = ctx.chapter || chapters[0];
 
   stage.innerHTML = `
     <div class="pdf-stage" data-scroll>
@@ -55,7 +55,9 @@ export async function start(ctx) {
   let renderTask = null;
 
   const prog = title.progress;
-  if (prog && prog.page) page = Math.min(numPages, Math.max(1, prog.page));
+  // only resume when the saved position belongs to this chapter
+  const resumeHere = prog && (chapters.length === 1 || prog.chapter_id === chapter.id);
+  if (resumeHere && prog.page) page = Math.min(numPages, Math.max(1, prog.page));
 
   function percent() {
     return (page / numPages) * 100;

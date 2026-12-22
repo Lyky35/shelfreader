@@ -305,6 +305,19 @@ async function main() {
     );
     console.log('  ✓ detail page chapter toggle works');
 
+    // ---- loose same-named files merge into one series ----
+    const merged = await cdp.eval(`(async () => {
+      const lib = await (await fetch('/api/library')).json();
+      const series = lib.titles.find((t) => t.title === 'Sample Grouped');
+      const strays = lib.titles.filter((t) => /^Sample Grouped \\d/.test(t.title));
+      return { series: series || null, strays: strays.length };
+    })()`);
+    if (!merged.series) throw new Error('merged series "Sample Grouped" not found');
+    if (merged.series.chapter_count !== 3)
+      throw new Error(`merged series has ${merged.series.chapter_count} chapters, expected 3`);
+    if (merged.strays !== 0) throw new Error(`${merged.strays} stray standalone titles left`);
+    console.log('  ✓ same-named loose files grouped into one series');
+
     // ---- PDF reader ----
     await cdp.eval(`location.hash = '#/read/${ids['Field-Guide']}'`);
     await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, { desc: 'pdf canvas' });

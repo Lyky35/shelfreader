@@ -331,6 +331,21 @@ function main() {
     done('Manga/Sample-OneShot.cbz');
   }
 
+  // 8. Loose same-named files merged into one series (the folder also holds
+  //    a junk empty subfolder, so it is a grouping — the CBZs still merge)
+  const grouped = path.join(manga, 'Sample Grouped');
+  if (FORCE && exists(grouped)) fs.rmSync(grouped, { recursive: true, force: true });
+  if (exists(grouped)) skip('Manga/Sample Grouped/');
+  else {
+    for (const n of ['01', '02', '03']) {
+      const dir = path.join(tmpPages, `grouped-${n}`);
+      makePages(dir, 4, `Grouped ${n}`);
+      zipDir(dir, path.join(grouped, `Sample Grouped ${n}.cbz`));
+    }
+    fs.mkdirSync(path.join(grouped, 'extras'), { recursive: true }); // junk: forces grouping
+    done('Manga/Sample Grouped/ (3 CBZs merged into one series)');
+  }
+
   // --- Mags ---
   const mags = path.join(LIB, 'Mags');
 

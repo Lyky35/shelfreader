@@ -1,7 +1,7 @@
 /** EPUB reader (epub.js). Remembers the current location (CFI) + percent. */
 export async function start(ctx) {
   const { title, chapters, stage, foot, save } = ctx;
-  const chapter = chapters[0];
+  const chapter = ctx.chapter || chapters[0];
 
   // epub.js ships as a classic script and needs JSZip on window; load both on demand.
   const loadScript = (src) =>
@@ -87,7 +87,9 @@ export async function start(ctx) {
 
   // Start where the user left off. NOTE: pass undefined (not null) when there
   // is no saved location — spine.get(null) fails to find the first section.
-  const startAt = title.progress?.location || undefined;
+  const prog = title.progress;
+  const resumeHere = prog && (chapters.length === 1 || prog.chapter_id === chapter.id);
+  const startAt = (resumeHere && prog.location) || undefined;
   try {
     await rendition.display(startAt);
   } catch (err) {
