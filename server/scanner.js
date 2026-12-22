@@ -329,12 +329,23 @@ export function scanLibrary() {
         );
         const now = Date.now();
         if (title) {
+          // Metadata-fetched covers live in DATA_DIR and must survive rescans:
+          // when the folder has no cover of its own, keep the downloaded one.
+          let newCover = info.cover;
+          if (!newCover) {
+            const prev = q.get('SELECT cover FROM titles WHERE id = ?', title.id);
+            try {
+              if (prev?.cover && JSON.parse(prev.cover).data) newCover = prev.cover;
+            } catch {
+              // unreadable old spec — replace it with the library value
+            }
+          }
           q.run(
             'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
             info.title,
             info.subcat,
             info.kind,
-            info.cover,
+            newCover,
             info.pageCount,
             info.chapters.length,
             dbPath,

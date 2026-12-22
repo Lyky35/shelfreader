@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { q } from './db.js';
 import { scanLibrary, chapterImages, zipImages, openZip } from './scanner.js';
+import { fetchMetadata } from './metadata.js';
 import {
   hashPassword,
   verifyPassword,
@@ -88,11 +89,14 @@ function titleWithProgress(title, userId) {
     id: title.id,
     category: title.category,
     title: title.title,
+    subcat: title.subcat || null,
     kind: title.kind,
     chapter_count: title.chapter_count,
     page_count: title.page_count,
     added_at: title.added_at,
     has_cover: !!title.cover,
+    description: title.description || null,
+    meta_source: title.meta_source || null,
     progress: progress
       ? {
           chapter_id: progress.chapter_id,
@@ -354,6 +358,68 @@ app.post('/api/rescan', requireAuth, (req, res) => {
   res.json({ ok: true, summary });
 });
 
+// ---------- metadata (descriptions + covers from public APIs) ----------
+
+app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
+  try {
+    const result = await fetchMetadata(req.params.id);
+    if (!result) {
+      return res.status(404).json({ error: 'No match found for this title on any metadata source.' });
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({ error: `Metadata lookup failed: ${err.message}` });
+  }
+});
+
+// Bulk fetch runs in the background (a big library takes a while); the UI
+// polls /api/metadata/status for progress.
+let metaJob = null;
+
+app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
+  if (metaJob?.running) {
+    return res.status(409).json({ error: 'A metadata fetch is already running.' });
+  }
+  // titles with no description that were never matched before (a source that
+  // matched but had no synopsis is not retried — the per-title button does that)
+  const targets = q.all(
+    `SELECT id, title FROM titles
+      WHERE (description IS NULL OR description = '') AND meta_source IS NULL
+      ORDER BY category, title`
+  );
+  metaJob = { running: true, total: targets.length, done: 0, updated: 0, noMatch: [], failed: [] };
+  (async () => {
+    for (const t of targets) {
+      try {
+        const result = await fetchMetadata(t.id);
+        if (result) metaJob.updated++;
+        else metaJob.noMatch.push({ id: t.id, title: t.title });
+      } catch (err) {
+        metaJob.failed.push({ id: t.id, title: t.title, error: err.message });
+      }
+      metaJob.done++;
+      await new Promise((r) => setTimeout(r, 400)); // be polite to the APIs
+    }
+    metaJob.running = false;
+  })();
+  res.json({ started: targets.length });
+});
+
+app.get('/api/metadata/status', requireAuth, (req, res) => {
+  res.json(
+    metaJob
+      ? {
+          running: metaJob.running,
+          total: metaJob.total,
+          done: metaJob.done,
+          updated: metaJob.updated,
+          noMatch: metaJob.noMatch,
+          failed: metaJob.failed,
+        }
+      : { running: false, total: 0, done: 0, updated: 0, noMatch: [], failed: [] }
+  );
+});
+
 // ---------- content serving ----------
 
 app.get('/api/title/:id/cover', requireAuth, (req, res) => {
@@ -367,6 +433,12 @@ app.get('/api/title/:id/cover', requireAuth, (req, res) => {
   }
   if (spec.file) {
     const file = libPath(spec.file);
+    if (!fs.existsSync(file)) return res.status(404).send();
+    return sendImage(res, file);
+  }
+  if (spec.data) {
+    // cover downloaded by a metadata fetch — lives in DATA_DIR, not the library
+    const file = path.join(config.dataDir, spec.data);
     if (!fs.existsSync(file)) return res.status(404).send();
     return sendImage(res, file);
   }

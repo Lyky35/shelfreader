@@ -198,6 +198,25 @@ async function main() {
     await cdp.screenshot('03-library.png');
     console.log('  ✓ library rendered with covers');
 
+    // ---- title detail page (cards link here now) ----
+    await cdp.eval(`document.querySelector('.card-grid .card').click()`);
+    await cdp.waitFor(`document.querySelector('.title-detail .td-info h1') !== null`, {
+      desc: 'title detail page',
+    });
+    const detail = await cdp.eval(`({
+      h1: document.querySelector('.td-info h1').textContent,
+      hasFetch: !!document.querySelector('[data-fetchmeta]'),
+      hasRead: !!document.querySelector('.td-actions a.btn.primary'),
+      chapters: document.querySelectorAll('.td-chapters li').length,
+    })`);
+    if (!detail.hasFetch || !detail.hasRead) {
+      throw new Error('title detail page is missing its action buttons');
+    }
+    await cdp.screenshot('03b-title-detail.png');
+    console.log(
+      `  ✓ title detail: "${detail.h1}"${detail.chapters ? `, ${detail.chapters} chapters listed` : ''}`
+    );
+
     // ---- comic reader (Kitsune-Tales) ----
     const ids = await cdp.eval(
       `(async () => (await (await fetch('/api/library')).json()).titles.reduce((m, t) => (m[t.title] = t.id, m), {}))()`

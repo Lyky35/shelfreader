@@ -59,6 +59,7 @@ async function route() {
     a.classList.toggle('active', a.dataset.nav === nav);
   }
 
+  if (/^\/title\/\d+$/.test(path)) return renderTitleDetail(path.slice(7));
   if (path === '/library') return renderLibrary(params);
   return renderDashboard();
 }
@@ -157,7 +158,7 @@ function cardHTML(t) {
       </div>`;
   }
   return `
-    <a class="card" href="#/read/${t.id}" title="${esc(t.title)}">
+    <a class="card" href="#/title/${t.id}" title="${esc(t.title)}">
       <div class="cover">${cover}</div>
       <div class="card-body">
         <div class="card-title">${esc(t.title)}</div>
@@ -245,6 +246,8 @@ async function renderLibrary(params) {
         <option value="newest">Newest added</option>
       </select>
       <input type="text" placeholder="Search titles&hellip;" data-search>
+      <button class="btn" data-fetchall
+        title="Download descriptions and covers (AniList / MangaDex / Open Library) for titles missing them">&#x2b07; Metadata</button>
     </div>
     <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>`;
 
@@ -254,6 +257,7 @@ async function renderLibrary(params) {
   const searchEl = view.querySelector('[data-search]');
   const gridEl = view.querySelector('[data-grid]');
   const countEl = view.querySelector('[data-count]');
+  const fetchAllBtn = view.querySelector('[data-fetchall]');
 
   statusEl.value = libState.status;
   sortEl.value = libState.sort;
@@ -318,8 +322,171 @@ async function renderLibrary(params) {
   }, 300);
   searchEl.oninput = debouncedSearch;
 
+  // bulk metadata fetch: starts a background job on the server, then polls
+  let metaPoll = null;
+  const stopPolling = () => {
+    if (metaPoll) clearInterval(metaPoll);
+    metaPoll = null;
+  };
+  const pollMeta = () => {
+    stopPolling();
+    metaPoll = setInterval(async () => {
+      if (!document.contains(fetchAllBtn)) return stopPolling(); // user left the page
+      let s;
+      try {
+        s = await api('/api/metadata/status');
+      } catch {
+        return; // keep polling
+      }
+      fetchAllBtn.textContent = `⬇ ${s.done}/${s.total}`;
+      if (!s.running) {
+        stopPolling();
+        const notFound = (s.noMatch?.length || 0) + (s.failed?.length || 0);
+        toast(`Metadata: ${s.updated} updated, ${notFound} not found.`);
+        fetchAllBtn.textContent = '⬇ Metadata';
+        fetchAllBtn.disabled = false;
+        loadGrid();
+      }
+    }, 1500);
+  };
+  fetchAllBtn.onclick = async () => {
+    fetchAllBtn.disabled = true;
+    try {
+      const res = await api('/api/metadata/fetch-all', { method: 'POST' });
+      if (!res.started) {
+        toast('No titles need metadata.');
+        fetchAllBtn.disabled = false;
+        return;
+      }
+      fetchAllBtn.textContent = `⬇ 0/${res.started}`;
+      pollMeta();
+    } catch (err) {
+      if (err.status === 409) pollMeta(); // already running (e.g. another tab)
+      else {
+        toast(err.message);
+        fetchAllBtn.disabled = false;
+      }
+    }
+  };
+
   renderTabs();
   await loadGrid();
+}
+
+// ---------------------------------------------------------------- title detail
+
+async function renderTitleDetail(id) {
+  view.innerHTML = '<div class="loading">Loading&hellip;</div>';
+  let data;
+  try {
+    data = await api(`/api/title/${id}`);
+  } catch (err) {
+    view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    return;
+  }
+
+  const t = data.title;
+  const chapters = data.chapters || [];
+  const p = t.progress;
+
+  const cover = t.has_cover
+    ? `<img src="/api/title/${t.id}/cover" alt="">`
+    : `<span class="cover-ph">${esc(initials(t.title))}</span>`;
+
+  view.innerHTML = `
+    <div class="title-detail">
+      <div class="td-cover">${cover}</div>
+      <div class="td-info">
+        <h1>${esc(t.title)}</h1>
+        <div class="td-badges">
+          <span class="badge">${esc(t.category)}</span>
+          ${t.subcat ? `<span class="badge" title="Library group">${esc(t.subcat)}</span>` : ''}
+          <span class="badge">${esc(kindLabel(t))}</span>
+          ${p?.finished ? '<span class="badge accent">&#10003; Finished</span>' : ''}
+        </div>
+        ${
+          p
+            ? `<div class="td-progress">
+                 <div class="pbar${p.finished ? ' done' : ''}"><div style="width:${Math.min(100, Math.max(0, p.percent || 0))}%"></div></div>
+                 <div class="plabel">${progressLabel(t)}</div>
+               </div>`
+            : ''
+        }
+        <div class="td-actions">
+          <a class="btn primary" href="#/read/${t.id}">${p && !p.finished ? '&#9654; Resume' : '&#9654; Read'}</a>
+          <button class="btn" data-fetchmeta title="Look up a description and cover on AniList / MangaDex / Open Library">&#x2b07; Fetch metadata</button>
+          ${p && !p.finished ? '<button class="btn" data-finish>&#10003; Finished</button>' : ''}
+          ${p ? '<button class="btn ghost" data-reset>&#x21ba; Reset</button>' : ''}
+        </div>
+        <div class="td-desc">${
+          t.description
+            ? esc(t.description)
+            : '<span class="dim">No description yet — &#8220;Fetch metadata&#8221; looks one up automatically.</span>'
+        }</div>
+        ${t.meta_source ? `<div class="td-src dim">Metadata from ${esc(t.meta_source)}</div>` : ''}
+        ${
+          chapters.length > 1
+            ? `<div class="td-chapters">
+                 <h2>Chapters</h2>
+                 <ol>${chapters
+                   .map(
+                     (c) =>
+                       `<li><span>${esc(c.title)}</span><span class="dim">${
+                         c.page_count ? `${c.page_count} pages` : esc(c.kind)
+                       }</span></li>`
+                   )
+                   .join('')}</ol>
+               </div>`
+            : ''
+        }
+      </div>
+    </div>`;
+
+  const fetchBtn = view.querySelector('[data-fetchmeta]');
+  fetchBtn.onclick = async () => {
+    fetchBtn.disabled = true;
+    fetchBtn.innerHTML = 'Looking up&hellip;';
+    try {
+      const res = await api(`/api/title/${t.id}/metadata`, { method: 'POST' });
+      toast(
+        res.description
+          ? `Updated from ${res.meta_source}${res.matched ? `: ${res.matched}` : ''}`
+          : `No description found (${res.meta_source}).`
+      );
+      await renderTitleDetail(t.id);
+    } catch (err) {
+      toast(err.message);
+      fetchBtn.disabled = false;
+      fetchBtn.innerHTML = '&#x2b07; Fetch metadata';
+    }
+  };
+
+  const finishBtn = view.querySelector('[data-finish]');
+  if (finishBtn) {
+    finishBtn.onclick = async () => {
+      try {
+        await api(`/api/title/${t.id}/finish`, { method: 'POST' });
+        toast('Marked as finished ✓');
+        await renderTitleDetail(t.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+
+  const resetBtn = view.querySelector('[data-reset]');
+  if (resetBtn) {
+    resetBtn.onclick = async () => {
+      if (!confirm('Reset your progress for this title?')) return;
+      try {
+        await api(`/api/title/${t.id}/reset`, { method: 'POST' });
+        toast('Progress reset.');
+        await renderTitleDetail(t.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
 }
 
 // ---------------------------------------------------------------- boot

@@ -112,7 +112,9 @@ export async function openReader(view, titleId) {
 
   root.querySelector('[data-act="back"]').onclick = () => {
     flushSave();
-    location.hash = '#/library';
+    // go back where we came from (usually the title detail page)
+    if (history.length > 1) history.back();
+    else location.hash = '#/library';
   };
 
   root.querySelector('[data-act="finish"]').onclick = async () => {

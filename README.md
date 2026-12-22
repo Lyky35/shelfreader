@@ -29,6 +29,11 @@ No tracking, no telemetry, no DRM dance — your files, your server.
     page jump box.
   - **EPUB** — epub.js with percentage progress and resume-from-location.
   - **TXT** — plain text with scroll-position memory.
+- **Metadata** — one click fills a title's description and cover from public
+  APIs (AniList / MangaDex for manga & comics, Open Library for books);
+  stored locally, so the shelf works offline afterwards.
+- **Title pages** — every card opens a detail page with cover, synopsis,
+  chapter list and your progress; reading starts from there.
 - **Mark finished / reset** per title, one click from the reader bar.
 - **Library scanner** — any top-level folder inside the library directory
   becomes a category (`Books`, `Comics`, `Manga`, …); below it, folders are
@@ -138,6 +143,33 @@ library/
             └── Deep-Loop/
                 └── 001/…png
 ```
+
+## Metadata (descriptions & covers)
+
+Titles start with whatever `cover.jpg` / CBZ cover they have on disk. For
+the rest:
+
+- **Per title** — open it (cards link to a detail page) → **⬇ Fetch metadata**.
+- **Whole library** — Library → **⬇ Metadata** fetches every title missing a
+  description, with live progress.
+
+Where the data comes from (no API keys, no accounts):
+
+| Content              | Source(s)                                  |
+| -------------------- | ------------------------------------------ |
+| manga / comics       | AniList → MangaDex → Open Library (fallbacks) |
+| books (pdf/epub/txt) | Open Library                               |
+
+The matcher scores search results by title (exact > starts-with > contains)
+and only accepts a plausible match — a title nothing recognises is left
+untouched rather than filled with something unrelated.
+
+- Descriptions and the matched source id are stored in the SQLite DB;
+  downloaded covers go to `data/covers/` (the library mount stays read-only).
+  Backing up `data/` therefore keeps your metadata too.
+- Covers already in your folders are never overwritten — a fetch only fills
+  gaps. Fetching a title again refreshes its description.
+- Everything is cached: after the first fetch the shelf needs no internet.
 
 ## How progress works
 

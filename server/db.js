@@ -36,6 +36,10 @@ db.exec(`
     page_count    INTEGER,                   -- total pages when known (image/cbz content)
     chapter_count INTEGER NOT NULL DEFAULT 0,
     added_at      INTEGER NOT NULL,
+    description   TEXT,                      -- synopsis from metadata fetch (AniList/MangaDex/OpenLibrary)
+    meta_source   TEXT,                      -- which service the metadata came from
+    meta_ref      TEXT,                      -- id of the matched entry on that service
+    meta_fetched_at INTEGER,
     UNIQUE(category, path)
   );
 
@@ -76,6 +80,12 @@ export const q = {
 const titleCols = db.prepare('PRAGMA table_info(titles)').all().map((c) => c.name);
 if (!titleCols.includes('subcat')) {
   db.exec('ALTER TABLE titles ADD COLUMN subcat TEXT');
+}
+if (!titleCols.includes('description')) {
+  db.exec('ALTER TABLE titles ADD COLUMN description TEXT');
+  db.exec('ALTER TABLE titles ADD COLUMN meta_source TEXT');
+  db.exec('ALTER TABLE titles ADD COLUMN meta_ref TEXT');
+  db.exec('ALTER TABLE titles ADD COLUMN meta_fetched_at INTEGER');
 }
 
 export function transaction(fn) {
