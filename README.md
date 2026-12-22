@@ -189,16 +189,21 @@ library/
 The server listens first — the login page works immediately, even on a huge
 library. Only then:
 
-1. **Scan worker thread** parses the folders, one title at a time, waiting
-   `TITLE_DELAY_MS` (default **1000 ms**) between titles. Each title is
-   written to the database as it is found and logged (`[scan] new
-   Manga/Berserk — 2 chapter(s), cover on disk`).
+1. **Scan worker thread** parses the folders — a **parallel walk**
+   (`SCAN_CONCURRENCY`, default **4** folders/archives in flight) that reads
+   cbz page counts from the zip **central directory only** (a few KB per
+   archive, not a full download) — and writes titles to the database in
+   **batches** (`INGEST_BATCH`, default 500 titles per transaction). Each
+   title is logged as it lands (`[scan] new Manga/Berserk — 2 chapter(s),
+   cover on disk`). `TITLE_DELAY_MS` (default **0**) optionally pauses
+   between batches.
 2. Every scanned title is pushed to connected browsers over
    **SSE** (`/api/events`), so cards appear on the shelf **live** — no
    reload needed — and a "Scanning… N titles" badge shows in the top bar.
 3. **Metadata worker thread** picks up titles that still lack a synopsis
-   (unless `AUTO_METADATA=false`) and looks them up, also one at a time
-   with the same pause. Results and errors are logged (`[metadata] …`).
+   (unless `AUTO_METADATA=false`) and looks them up, one at a time with a
+   polite pause (`METADATA_DELAY_MS`, default **1000 ms**) so the public
+   APIs are treated kindly. Results and errors are logged (`[metadata] …`).
 
 Titles that are **still being written to** — a copy or download in progress,
 anything under them touched within `STABLE_WINDOW_MS` (default **60 s**) —
@@ -280,7 +285,10 @@ Environment variables or a `config.json` in the project root (env wins):
 | `DATA_DIR`       | `./data`       | SQLite database location         |
 | `SESSION_DAYS`   | `30`           | login session lifetime           |
 | `GROUP_FOLDERS`  | (empty)        | comma-separated folder names that are always groupings, e.g. `letters,numbers` |
-| `TITLE_DELAY_MS` | `1000`         | pause between titles while the scan / metadata workers run |
+| `SCAN_CONCURRENCY` | `4`          | folders / cbz archives the scan works on at once (raise for network mounts; `UV_THREADPOOL_SIZE` caps it — the Docker image sets 16) |
+| `INGEST_BATCH`   | `500`          | titles written per SQLite transaction during a scan (bulk load) |
+| `TITLE_DELAY_MS` | `0`            | pause between title batches while the scan runs |
+| `METADATA_DELAY_MS` | `1000`      | pause between metadata lookups — paces the public APIs, keep it polite |
 | `STABLE_WINDOW_MS` | `60000`      | titles changed within this window count as "still being written" — skipped, then auto re-checked; `0` disables |
 | `AUTO_METADATA`  | `true`         | look up description + cover automatically for scanned titles |
 | `COMICVINE_API_KEY` | (empty)      | optional — enables ComicVine for comics lookups (free key at comicvine.gamespot.com/api) |

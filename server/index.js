@@ -26,6 +26,13 @@ import {
   requireAuth,
 } from './auth.js';
 
+// fs.promises (the scan's parallel folder/archive I/O) runs on libuv's thread
+// pool, which defaults to 4 threads. Widen it so SCAN_CONCURRENCY above 4
+// actually means that many parallel reads. Must be set before the first
+// async fs call — the imports above only do sync I/O at load time, and scan
+// workers spawned later inherit this through process.env.
+if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const app = express();
@@ -594,8 +601,8 @@ for (const cat of config.defaultCategories) {
 }
 
 // The site comes up first and is usable immediately. Only once it is
-// listening does the background scan start — on its own worker thread, one
-// title at a time, logging everything and updating the shelf live via SSE.
+// listening does the background scan start — on its own worker thread,
+// logging everything and updating the shelf live via SSE.
 app.listen(config.port, () => {
   log('server', `Shelfreader listening on http://localhost:${config.port}`);
   log('server', `library: ${config.libraryDir}`);

@@ -2,9 +2,10 @@
  * Background pipeline.
  *
  * The HTTP server comes up first and is fully usable immediately. Folder
- * parsing then runs on a dedicated worker thread (scan-worker.js), one title
- * at a time with a pause between them, and metadata lookups run on a second
- * worker thread (metadata-worker.js). Neither blocks the site.
+ * parsing then runs on a dedicated worker thread (scan-worker.js) — a
+ * parallel walk with batched writes — and metadata lookups run on a second
+ * worker thread (metadata-worker.js), paced politely for the public APIs.
+ * Neither blocks the site.
  *
  * Progress is logged by the workers and pushed to connected browsers over
  * SSE (GET /api/events), so the shelf updates live while the scan runs.

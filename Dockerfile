@@ -13,7 +13,8 @@ COPY public ./public
 ENV DATA_DIR=/data \
     LIBRARY_DIR=/library \
     PORT=3000 \
-    NODE_ENV=production
+    NODE_ENV=production \
+    UV_THREADPOOL_SIZE=16
 
 RUN mkdir -p /data /library
 VOLUME ["/data"]

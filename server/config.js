@@ -28,9 +28,28 @@ export const config = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
-  // Pause between titles during the background scan / metadata passes
-  // (ms). The site stays responsive; this only paces the workers.
-  titleDelayMs: Number(process.env.TITLE_DELAY_MS ?? fileConfig.titleDelayMs ?? 1000),
+  // Pause between title batches during the background scan (ms). The walk is
+  // parallel and writes are batched, so the default is 0 — raise it only if
+  // you want the scan to trickle. Metadata pacing is separate (below).
+  titleDelayMs: Number(process.env.TITLE_DELAY_MS ?? fileConfig.titleDelayMs ?? 0),
+  // Pause between metadata lookups (ms) — this one paces the public APIs
+  // (AniList/MangaDex/Wikipedia/…), so it keeps a polite default.
+  metadataDelayMs: Number(
+    process.env.METADATA_DELAY_MS ?? fileConfig.metadataDelayMs ?? 1000
+  ),
+  // How many folders / cbz archives the scan works on at once. Library I/O
+  // on a network mount is latency-bound, so parallelism is the speedup.
+  // (fs.promises runs on libuv's thread pool — UV_THREADPOOL_SIZE must be at
+  // least this; the Dockerfile and index.js set it to 16.)
+  scanConcurrency: Math.min(
+    32,
+    Math.max(1, Number(process.env.SCAN_CONCURRENCY ?? fileConfig.scanConcurrency ?? 4) || 4)
+  ),
+  // Titles written per SQLite transaction during a scan (bulk load).
+  ingestBatchSize: Math.min(
+    5000,
+    Math.max(1, Number(process.env.INGEST_BATCH ?? fileConfig.ingestBatch ?? 500) || 500)
+  ),
   // Titles whose files changed within this window (ms) count as "still being
   // written to" (an active copy/download): the scan skips them and re-checks
   // them in settle passes once things quiet down. STABLE_WINDOW_MS=0 disables.

@@ -2,10 +2,12 @@
  * Scan worker thread.
  *
  * Parses the library folders on its own thread — the HTTP server stays free
- * and responsive while this runs. One title at a time, with a configurable
- * pause between titles (TITLE_DELAY_MS, default 1s). Every step and every
- * error is logged; progress events are posted to the main thread, which
- * pushes them to connected browsers so the shelf updates live.
+ * and responsive while this runs. The walk is parallel (SCAN_CONCURRENCY
+ * folders/archives in flight) and titles are written in batches (INGEST_BATCH
+ * per transaction); TITLE_DELAY_MS (default 0) optionally pauses between
+ * batches. Every step and every error is logged; progress events are posted
+ * to the main thread, which pushes them to connected browsers so the shelf
+ * updates live.
  */
 import { parentPort } from 'node:worker_threads';
 import { scanLibraryStream } from './scanner.js';
@@ -13,7 +15,7 @@ import { log, logError } from './log.js';
 import { config } from './config.js';
 
 const delayMs =
-  Number.isFinite(config.titleDelayMs) && config.titleDelayMs >= 0 ? config.titleDelayMs : 1000;
+  Number.isFinite(config.titleDelayMs) && config.titleDelayMs >= 0 ? config.titleDelayMs : 0;
 
 (async () => {
   log('scan', `worker started — library: ${config.libraryDir}, ${delayMs} ms pause between titles`);

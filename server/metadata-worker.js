@@ -2,10 +2,11 @@
  * Metadata worker thread.
  *
  * Looks up descriptions + covers on its own thread — one title at a time,
- * with a pause between titles so the APIs are treated politely. The main
- * thread feeds it work with { type: 'fetch', id } messages (automatically
- * for freshly scanned titles, and for the "Fetch metadata" buttons); results
- * and errors are logged here and posted back to the main thread.
+ * with a pause between titles (METADATA_DELAY_MS, default 1s) so the public
+ * APIs are treated politely. The main thread feeds it work with
+ * { type: 'fetch', id } messages (automatically for freshly scanned titles,
+ * and for the "Fetch metadata" buttons); results and errors are logged here
+ * and posted back to the main thread.
  */
 import { parentPort } from 'node:worker_threads';
 import { fetchMetadata } from './metadata.js';
@@ -14,7 +15,9 @@ import { log, logError } from './log.js';
 import { config } from './config.js';
 
 const delayMs =
-  Number.isFinite(config.titleDelayMs) && config.titleDelayMs >= 0 ? config.titleDelayMs : 1000;
+  Number.isFinite(config.metadataDelayMs) && config.metadataDelayMs >= 0
+    ? config.metadataDelayMs
+    : 1000;
 
 const queue = [];
 let running = false;

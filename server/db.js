@@ -9,6 +9,10 @@ export const db = new DatabaseSync(path.join(config.dataDir, 'shelfreader.db'));
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  -- WAL + NORMAL: a commit no longer fsyncs every time (scans write thousands
+  -- of titles). Durability on process crash is unchanged; only a power loss
+  -- at the exact commit moment can lose the tail — and the library re-scans.
   PRAGMA foreign_keys = ON;
   -- scan/metadata worker threads write concurrently with the HTTP thread;
   -- wait for the write lock instead of failing with SQLITE_BUSY
@@ -219,6 +223,18 @@ export function replayTransactionLog() {
 let txSeq = 0;
 let txPending = null; // entries opened inside the current transaction attempt
 
+// Prepared statements are cached and reused — a scan issues the same handful
+// of queries thousands of times, and re-preparing per call adds up.
+const stmtCache = new Map();
+const stmt = (sql) => {
+  let s = stmtCache.get(sql);
+  if (!s) {
+    s = db.prepare(sql);
+    stmtCache.set(sql, s);
+  }
+  return s;
+};
+
 function runLogged(sql, params) {
   const id = ++txSeq;
   const entry = { id, ts: Date.now(), sql, params };
@@ -227,10 +243,10 @@ function runLogged(sql, params) {
     // inside a transaction: no per-statement retry — the transaction retries
     // as a whole (a stale snapshot needs a fresh one, not a retry of the same)
     txPending.push(entry);
-    return db.prepare(sql).run(...params);
+    return stmt(sql).run(...params);
   }
   try {
-    const result = retrySync(() => db.prepare(sql).run(...params));
+    const result = retrySync(() => stmt(sql).run(...params));
     appendLine(TX_LOG, { id, done: true });
     return result;
   } catch (err) {
@@ -241,8 +257,8 @@ function runLogged(sql, params) {
 }
 
 export const q = {
-  get: (sql, ...params) => retrySync(() => db.prepare(sql).get(...params)),
-  all: (sql, ...params) => retrySync(() => db.prepare(sql).all(...params)),
+  get: (sql, ...params) => retrySync(() => stmt(sql).get(...params)),
+  all: (sql, ...params) => retrySync(() => stmt(sql).all(...params)),
   run: (sql, ...params) => runLogged(sql, params),
 };
 
