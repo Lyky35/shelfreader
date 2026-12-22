@@ -31,8 +31,9 @@ No tracking, no telemetry, no DRM dance — your files, your server.
   - **TXT** — plain text with scroll-position memory.
 - **Mark finished / reset** per title, one click from the reader bar.
 - **Library scanner** — any top-level folder inside the library directory
-  becomes a category (`Books`, `Comics`, `Manga`, …). Rescan on demand with
-  the ↻ button.
+  becomes a category (`Books`, `Comics`, `Manga`, …); below it, folders are
+  scanned **recursively at any depth**, so grouping folders like `letters/`
+  or `numbers/` are descended into. Rescan on demand with the ↻ button.
 - **Covers** — `cover.jpg`/`folder.jpg` in a series folder, or the first
   image inside a CBZ; nice placeholders otherwise.
 - Plain by design: one Express server, no build step, no frontend framework.
@@ -75,15 +76,38 @@ npm start
 ## Library layout
 
 Everything lives under `library/` (configurable). Each top-level directory is
-a category; inside it:
+a category; below it, folders are **recursed into at any depth**: a folder
+that holds content (image chapters, CBZ files, a book file) is a series, a
+folder that holds other folders is a grouping (`letters`, `numbers`, alphabet
+or decade folders) and is descended into. Grouping folders are shown on each
+title's card.
 
 | What you drop in                     | How it's understood                          |
 | ------------------------------------ | -------------------------------------------- |
 | `Manga/Series/Chapter-001/*.png`     | series **Kitsune-Tales** with image chapters |
+| `Manga/letters/Series/…`             | series, filed under the `letters` group      |
+| `Manga/numbers/2000s/Series/…`       | series, nested groupings are fine            |
 | `Comics/Starfall/Issue-01.cbz`       | series with CBZ chapters                     |
 | `Comics/Dawnbreaker-Vol1.cbz`        | single-title comic                          |
+| `Manga/letters/One-Shot.cbz`         | standalone title (in a grouping folder)      |
 | `Books/Novel.epub`, `Books/Guide.pdf`, `Books/story.txt` | single-file books |
 | `Books/Boxed-Set/book.epub` + `cover.jpg` | folder holding one book file, with cover |
+
+How series folders are told apart from grouping folders:
+
+- image subfolders named like chapters (`001`, `ch02`, `vol. 3`, `#05`, …)
+  are chapters; subfolders named like series (`Deep-Loop`) make the parent a
+  grouping;
+- a folder mixing loose book/CBZ files with subfolders that are not chapter
+  folders (`letters/{Berserk/, One-Shot.cbz}`) is a grouping — the loose
+  files become standalone titles;
+- `cover.jpg`/`folder.jpg` in a series folder is a cover, never a page.
+
+Two edge cases: a folder whose direct contents are **only** loose CBZ/book
+files (`letters/{A.cbz, B.cbz}`) is read as one series with those files as
+chapters — put each title in its own subfolder if you want them separate.
+And folder names listed in `GROUP_FOLDERS` (e.g. `letters,numbers`) are
+**always** groupings, whatever they contain.
 
 Supported page images: `jpg, jpeg, png, gif, webp, avif, bmp`.
 Archives: `.cbz` (zip). Chapters sort naturally (`Chapter-2` before
@@ -103,10 +127,16 @@ library/
 │       └── Issue-02.cbz
 └── Manga/
     ├── Sample-OneShot.cbz
-    └── Kitsune-Tales/
-        ├── cover.jpg
-        ├── Chapter-001/…png
-        └── Chapter-002/…png
+    ├── letters/
+    │   ├── Berserk/
+    │   │   ├── cover.jpg
+    │   │   ├── 001/…png
+    │   │   └── 002/…png
+    │   └── One-Shot.cbz
+    └── numbers/
+        └── 1/
+            └── Deep-Loop/
+                └── 001/…png
 ```
 
 ## How progress works
@@ -130,6 +160,7 @@ Environment variables or a `config.json` in the project root (env wins):
 | `LIBRARY_DIR`    | `./library`    | where your books live            |
 | `DATA_DIR`       | `./data`       | SQLite database location         |
 | `SESSION_DAYS`   | `30`           | login session lifetime           |
+| `GROUP_FOLDERS`  | (empty)        | comma-separated folder names that are always groupings, e.g. `letters,numbers` |
 
 ```json
 { "port": 8080, "libraryDir": "/srv/books" }

@@ -265,6 +265,14 @@ section.block > h2 a { margin-left: auto; font-size: 14px; font-weight: 500; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.card-subcat {
+  color: var(--text-dim);
+  font-size: 11px;
+  opacity: 0.75;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .card-meta { color: var(--text-dim); font-size: 12px; }
 
 .pbar {

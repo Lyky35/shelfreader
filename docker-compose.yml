@@ -20,6 +20,7 @@ services:
       LIBRARY_DIR: /library
       PORT: "3000"
       # SESSION_DAYS: "30"
+      # GROUP_FOLDERS: "letters,numbers"   # folder names always treated as groupings
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e",

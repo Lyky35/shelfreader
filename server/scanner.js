@@ -36,6 +36,25 @@ function listImages(dir) {
     .sort(nat);
 }
 
+/**
+ * Like listImages, but excluding cover.* files: a cover sitting in a series
+ * folder is not a chapter page, and must not make the folder look like a
+ * loose-image series (which would re-classify grouping folders around it).
+ */
+function contentImages(dir) {
+  return listImages(dir).filter((n) => !COVER_NAMES.test(path.basename(n)));
+}
+
+/**
+ * Chapter-ish folder names: "001", "12", "ch02", "Chapter 3", "vol. 4",
+ * "#05", "Part 2", ... Used to tell chapter folders apart from series
+ * folders ("Deep-Loop", "Berserk"), so a grouping folder whose children are
+ * series is not mistaken for a series whose children are chapters.
+ */
+const CHAPTERISH =
+  /^(?:ch(?:apter)?|vol(?:ume)?|ep(?:isode)?|pt|part|no|nr)?[\s._#-]*\d+(?:\.\d+)?$/i;
+const isChapterName = (n) => CHAPTERISH.test(n.trim());
+
 /** Sorted image entry names inside a .cbz. */
 function listZipImages(zipPath) {
   try {
@@ -89,7 +108,8 @@ function scanFolderChapters(dir) {
 
   for (const e of entries) {
     if (e.isDirectory()) {
-      const imgs = listImages(path.join(dir, e.name));
+      // cover-only folders don't count as chapters (the cover is not a page)
+      const imgs = contentImages(path.join(dir, e.name));
       if (imgs.length) {
         candidates.push({
           sortKey: e.name,
@@ -119,8 +139,8 @@ function scanFolderChapters(dir) {
     return candidates.map((c) => c.chapter);
   }
 
-  // No sub-chapters: loose images form one chapter...
-  const loose = listImages(dir);
+  // No sub-chapters: loose images (covers excluded) form one chapter...
+  const loose = contentImages(dir);
   if (loose.length) {
     return [{ title: 'Full', fullPath: dir, kind: 'images', pageCount: loose.length }];
   }
@@ -160,8 +180,103 @@ function singleFileTitle(dir, entry) {
 }
 
 /**
+ * Series info for a content directory, or null when the directory is a
+ * grouping folder (or holds no readable content).
+ *
+ * A directory is content when scanFolderChapters finds chapters in it
+ * (image subfolders, .cbz files, loose images, a lone book file). Two cases
+ * are still treated as groupings and recursed into:
+ *  - its image subfolders don't look like chapter names (001, ch02, vol. 3),
+ *    i.e. they are series themselves (numbers/1/{Deep-Loop/});
+ *  - it mixes loose book/cbz files with subfolders that are not image
+ *    chapters (letters/{Berserk/, One-Shot.cbz}) — the subfolder is then
+ *    scanned as its own series and the loose files become standalone titles.
+ * Folder names listed in config.groupFolders are always groupings.
+ */
+function folderTitle(dir, category, subcat) {
+  if (config.groupFolders.includes(path.basename(dir))) return null;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.'));
+  } catch {
+    return null;
+  }
+
+  const chapters = scanFolderChapters(dir);
+  if (!chapters.length) return null;
+
+  const imageSubdirs = entries.filter(
+    (e) => e.isDirectory() && contentImages(path.join(dir, e.name)).length > 0
+  );
+
+  // Image subfolders that don't look like chapter names (001, ch02, vol. 3)
+  // mean this folder groups series, not chapters — e.g. numbers/1/{Deep-Loop/}
+  // is a grouping, not a series named "1" with a chapter called "Deep-Loop".
+  if (imageSubdirs.length && !imageSubdirs.some((e) => isChapterName(e.name))) return null;
+
+  // A folder mixing loose book files with subfolders that are NOT image
+  // chapters is also a grouping (e.g. letters/{Berserk/, One-Shot.cbz}).
+  const nonImageSubdirs = entries.filter(
+    (e) => e.isDirectory() && contentImages(path.join(dir, e.name)).length === 0
+  );
+  const hasLooseBooks = entries.some(
+    (e) => e.isFile() && (CBZ_EXTS.has(ext(e.name)) || FILE_KINDS[ext(e.name)])
+  );
+  if (nonImageSubdirs.length && hasLooseBooks) return null;
+
+  const kind = chapters.length === 1 && FILE_KINDS[chapters[0].kind] ? chapters[0].kind : 'folder';
+  return {
+    category,
+    title: path.basename(dir),
+    fullPath: dir,
+    kind: chapters.some((c) => c.kind === 'images' || c.kind === 'cbz') ? 'folder' : kind,
+    cover: folderCover(dir),
+    pageCount: chapters.every((c) => c.pageCount != null)
+      ? chapters.reduce((s, c) => s + c.pageCount, 0)
+      : null,
+    chapters,
+    subcat: subcat || null,
+  };
+}
+
+/**
+ * Recursively collect every title below a category directory. Grouping
+ * folders are recursed into at any depth; lone book/cbz files found inside
+ * them become standalone titles.
+ */
+function collectTitles(dir, category, subcat, out) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.'));
+  } catch {
+    return;
+  }
+
+  for (const e of entries) {
+    const fullPath = path.join(dir, e.name);
+
+    if (e.isFile()) {
+      if (CBZ_EXTS.has(ext(e.name)) || FILE_KINDS[ext(e.name)]) {
+        out.push({ ...singleFileTitle(dir, e), category, subcat: subcat || null });
+      }
+    } else if (e.isDirectory()) {
+      const info = folderTitle(fullPath, category, subcat);
+      if (info) {
+        out.push(info);
+      } else {
+        collectTitles(fullPath, category, subcat ? `${subcat}/${e.name}` : e.name, out);
+      }
+    }
+  }
+}
+
+/**
  * Scan the library root. Every top-level directory is a category
- * (Books, Comics, Manga, ...). Returns a small summary.
+ * (Books, Comics, Manga, ...). Below a category, folders are recursed into
+ * at any depth: folders that hold content are series, folders that hold
+ * only other folders are groupings ("letters", "numbers", alphabet folders).
+ * Returns a small summary.
  */
 export function scanLibrary() {
   const root = config.libraryDir;
@@ -185,45 +300,18 @@ export function scanLibrary() {
   const summary = { categories: 0, titles: 0, chapters: 0, removed: 0 };
 
   transaction(() => {
-    const seenTitlePaths = new Set();
-
     for (const category of categories) {
       const catDir = path.join(root, category);
-      const entries = fs
-        .readdirSync(catDir, { withFileTypes: true })
-        .filter((e) => !e.name.startsWith('.'));
 
       // Titles removed from disk
       const existing = q.all('SELECT id, path FROM titles WHERE category = ?', category);
       const keepPaths = new Set();
 
-      for (const entry of entries) {
-        let info = null;
+      // Everything below the category, recursed through grouping folders
+      const infos = [];
+      collectTitles(catDir, category, '', infos);
 
-        if (entry.isFile()) {
-          if (CBZ_EXTS.has(ext(entry.name)) || FILE_KINDS[ext(entry.name)]) {
-            info = singleFileTitle(catDir, entry);
-          }
-        } else if (entry.isDirectory()) {
-          const fullPath = path.join(catDir, entry.name);
-          const chapters = scanFolderChapters(fullPath);
-          if (chapters.length) {
-            const kind = chapters.length === 1 && FILE_KINDS[chapters[0].kind] ? chapters[0].kind : 'folder';
-            info = {
-              category,
-              title: entry.name,
-              fullPath,
-              kind: chapters.some((c) => c.kind === 'images' || c.kind === 'cbz') ? 'folder' : kind,
-              cover: folderCover(fullPath),
-              pageCount: chapters.every((c) => c.pageCount != null)
-                ? chapters.reduce((s, c) => s + c.pageCount, 0)
-                : null,
-              chapters,
-            };
-          }
-        }
-
-        if (!info) continue;
+      for (const info of infos) {
         // Store library-relative paths; keep both forms around so rows written
         // by older versions (absolute paths) still match and are migrated in
         // place instead of being deleted (which would wipe reading progress).
@@ -242,8 +330,9 @@ export function scanLibrary() {
         const now = Date.now();
         if (title) {
           q.run(
-            'UPDATE titles SET title=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
+            'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
             info.title,
+            info.subcat,
             info.kind,
             info.cover,
             info.pageCount,
@@ -253,10 +342,11 @@ export function scanLibrary() {
           );
         } else {
           const res = q.run(
-            `INSERT INTO titles (category, title, path, kind, cover, page_count, chapter_count, added_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO titles (category, title, subcat, path, kind, cover, page_count, chapter_count, added_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             category,
             info.title,
+            info.subcat,
             dbPath,
             info.kind,
             info.cover,

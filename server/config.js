@@ -19,4 +19,13 @@ export const config = {
   dataDir: path.resolve(process.env.DATA_DIR || fileConfig.dataDir || path.join(root, 'data')),
   sessionDays: Number(process.env.SESSION_DAYS || fileConfig.sessionDays || 30),
   defaultCategories: ['Books', 'Comics', 'Manga'],
+  // Folder names that are always treated as grouping folders (recursed into),
+  // even when they directly contain image-folder series. Comma-separated, e.g.
+  // GROUP_FOLDERS="letters,numbers" or { "groupFolders": ["letters"] }.
+  groupFolders: String(
+    process.env.GROUP_FOLDERS || fileConfig.groupFolders || ''
+  )
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
 };

@@ -188,6 +188,7 @@ app.get('/api/library', requireAuth, (req, res) => {
     id: t.id,
     category: t.category,
     title: t.title,
+    subcat: t.subcat || null,
     kind: t.kind,
     chapter_count: t.chapter_count,
     page_count: t.page_count,

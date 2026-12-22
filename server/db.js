@@ -29,6 +29,7 @@ db.exec(`
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     category      TEXT NOT NULL,
     title         TEXT NOT NULL,
+    subcat        TEXT,                      -- grouping folder path below the category (e.g. "letters/A")
     path          TEXT NOT NULL,
     kind          TEXT NOT NULL,             -- pdf | epub | txt | cbz | folder
     cover         TEXT,                      -- JSON: {"file":rel} or {"zip":rel,"entry":name}; paths are library-relative
@@ -70,6 +71,12 @@ export const q = {
   all: (sql, ...params) => db.prepare(sql).all(...params),
   run: (sql, ...params) => db.prepare(sql).run(...params),
 };
+
+// Migrations for databases created before a column existed.
+const titleCols = db.prepare('PRAGMA table_info(titles)').all().map((c) => c.name);
+if (!titleCols.includes('subcat')) {
+  db.exec('ALTER TABLE titles ADD COLUMN subcat TEXT');
+}
 
 export function transaction(fn) {
   db.exec('BEGIN');

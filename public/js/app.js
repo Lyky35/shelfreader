@@ -161,6 +161,7 @@ function cardHTML(t) {
       <div class="cover">${cover}</div>
       <div class="card-body">
         <div class="card-title">${esc(t.title)}</div>
+        ${t.subcat ? `<div class="card-subcat" title="Library folder group">${esc(t.subcat)}</div>` : ''}
         <div class="card-meta">
           <span class="badge">${esc(t.category)}</span>
           <span class="badge">${esc(kindLabel(t))}</span>

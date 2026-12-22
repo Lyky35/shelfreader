@@ -63,7 +63,9 @@ What the flags mean:
 
 The image bakes in sensible defaults (`DATA_DIR=/data`, `LIBRARY_DIR=/library`,
 `PORT=3000`), so no `-e` flags are needed. Override only if you want, e.g.
-`-e SESSION_DAYS=90`.
+`-e SESSION_DAYS=90` or `-e GROUP_FOLDERS=letters,numbers` (force folder
+names to always be treated as groupings — see the README's library layout
+section).
 
 First run:
 
