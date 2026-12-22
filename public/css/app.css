@@ -156,6 +156,8 @@ a:hover { text-decoration: underline; }
 .btn.ghost { background: transparent; }
 .btn.small { padding: 4px 10px; font-size: 13px; }
 .btn.danger { color: var(--danger); }
+.btn.on { background: var(--ok); border-color: var(--ok); color: #fff; }
+.btn.on:hover { filter: brightness(1.1); background: var(--ok); }
 
 .btn-icon {
   border: 1px solid var(--border);
@@ -382,12 +384,33 @@ section.block > h2 a { margin-left: auto; font-size: 14px; font-weight: 500; }
 }
 .td-chapters li {
   display: flex;
-  justify-content: space-between;
-  gap: 14px;
+  align-items: center;
+  gap: 10px;
   padding: 7px 12px;
   font-size: 13px;
 }
 .td-chapters li + li { border-top: 1px solid var(--border); }
+.td-chapters .ch-title { flex: 1; }
+/* round read/unread toggle in front of each chapter */
+.ch-read {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ok);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ch-read:hover { border-color: var(--ok); }
+.ch-read.on { background: var(--ok); border-color: var(--ok); color: #fff; }
+.ch-read:disabled { opacity: 0.5; cursor: default; }
 
 @media (max-width: 720px) {
   .title-detail { grid-template-columns: 1fr; gap: 16px; }

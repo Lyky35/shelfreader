@@ -86,6 +86,16 @@ function getProgress(userId, titleId) {
   );
 }
 
+/** chapters_read is stored as a JSON array of chapter ids. */
+function parseChaptersRead(json) {
+  try {
+    const arr = JSON.parse(json || '[]');
+    return Array.isArray(arr) ? arr.map(Number).filter(Number.isFinite) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** DB paths are library-relative so the database survives the library being
  *  mounted somewhere else (host path vs container path). Absolute paths from
  *  older versions are used as-is. */
@@ -114,6 +124,7 @@ function titleWithProgress(title, userId) {
           page: progress.page,
           percent: progress.percent,
           finished: !!progress.finished,
+          chapters_read: parseChaptersRead(progress.chapters_read),
           updated_at: progress.updated_at,
         }
       : null,
@@ -226,9 +237,11 @@ app.get('/api/library', requireAuth, (req, res) => {
 app.get('/api/title/:id', requireAuth, (req, res) => {
   const title = getTitle(req.params.id);
   if (!title) return res.status(404).json({ error: 'Not found.' });
+  const progress = getProgress(req.user.id, title.id);
+  const readIds = new Set(parseChaptersRead(progress?.chapters_read));
   const chapters = q
     .all('SELECT id, idx, title, kind, page_count FROM chapters WHERE title_id = ? ORDER BY idx', title.id)
-    .map((c) => ({ id: c.id, idx: c.idx, title: c.title, kind: c.kind, page_count: c.page_count }));
+    .map((c) => ({ id: c.id, idx: c.idx, title: c.title, kind: c.kind, page_count: c.page_count, read: readIds.has(c.id) }));
   res.json({ title: titleWithProgress(title, req.user.id), chapters });
 });
 
@@ -287,18 +300,62 @@ function saveProgressHandler(req, res) {
 app.put('/api/title/:id/progress', requireAuth, saveProgressHandler);
 app.post('/api/title/:id/progress', requireAuth, saveProgressHandler);
 
+// Mark (or unmark) a single chapter as read. The marks live in the user's
+// progress row (chapters_read, a JSON array of chapter ids) — marking the
+// first chapter of a title creates the row, reset clears everything.
+app.post('/api/title/:id/chapters/:cid/read', requireAuth, (req, res) => {
+  const title = getTitle(req.params.id);
+  if (!title) return res.status(404).json({ error: 'Not found.' });
+  const cid = Number(req.params.cid);
+  const chapter = q.get('SELECT id FROM chapters WHERE id = ? AND title_id = ?', cid, title.id);
+  if (!chapter) return res.status(400).json({ error: 'Invalid chapter.' });
+  const read = req.body?.read !== false; // default: mark as read
+
+  const existing = getProgress(req.user.id, title.id);
+  const ids = new Set(parseChaptersRead(existing?.chapters_read));
+  if (read) ids.add(cid);
+  else ids.delete(cid);
+  const json = JSON.stringify([...ids].sort((a, b) => a - b));
+  const now = Date.now();
+
+  if (existing) {
+    q.run(
+      'UPDATE progress SET chapters_read=?, updated_at=? WHERE user_id=? AND title_id=?',
+      json,
+      now,
+      req.user.id,
+      title.id
+    );
+  } else {
+    q.run(
+      `INSERT INTO progress (user_id, title_id, chapter_id, page, percent, location, finished, chapters_read, updated_at)
+       VALUES (?, ?, NULL, NULL, 0, NULL, 0, ?, ?)`,
+      req.user.id,
+      title.id,
+      json,
+      now
+    );
+  }
+  res.json({ ok: true, chapters_read: [...ids] });
+});
+
 app.post('/api/title/:id/finish', requireAuth, (req, res) => {
   const title = getTitle(req.params.id);
   if (!title) return res.status(404).json({ error: 'Not found.' });
   const last = q.get('SELECT id FROM chapters WHERE title_id = ? ORDER BY idx DESC LIMIT 1', title.id);
+  // finished means read: every chapter gets its read mark too
+  const allIds = q
+    .all('SELECT id FROM chapters WHERE title_id = ? ORDER BY idx', title.id)
+    .map((c) => c.id);
   q.run(
-    `INSERT INTO progress (user_id, title_id, chapter_id, page, percent, location, finished, updated_at)
-     VALUES (?, ?, ?, NULL, 100, NULL, 1, ?)
+    `INSERT INTO progress (user_id, title_id, chapter_id, page, percent, location, finished, chapters_read, updated_at)
+     VALUES (?, ?, ?, NULL, 100, NULL, 1, ?, ?)
      ON CONFLICT(user_id, title_id) DO UPDATE SET
-       percent = 100, finished = 1, updated_at = excluded.updated_at`,
+       percent = 100, finished = 1, chapters_read = excluded.chapters_read, updated_at = excluded.updated_at`,
     req.user.id,
     title.id,
     last ? last.id : null,
+    JSON.stringify(allIds),
     Date.now()
   );
   res.json({ ok: true });

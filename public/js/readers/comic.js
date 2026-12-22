@@ -93,7 +93,7 @@ export async function start(ctx) {
       if (chIdx > 0) {
         chIdx -= 1;
         page = 1;
-        if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1);
+        if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1); ctx.syncChapterUI?.();
         show();
       }
       return;
@@ -102,7 +102,7 @@ export async function start(ctx) {
       if (chIdx < chapters.length - 1) {
         chIdx += 1;
         page = 1;
-        if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1);
+        if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1); ctx.syncChapterUI?.();
         show();
       } else {
         ctx.toast('That’s the end — mark it finished? ✓');
@@ -117,7 +117,7 @@ export async function start(ctx) {
     chIdx = Math.max(0, Math.min(chapters.length - 1, idx));
     const max = chapter().page_count || 1;
     page = Math.max(1, Math.min(max, atPage));
-    if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1);
+    if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1); ctx.syncChapterUI?.();
     show();
   }
 
@@ -181,7 +181,7 @@ export async function start(ctx) {
       page = prog.page || 1;
     }
   }
-  if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1);
+  if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1); ctx.syncChapterUI?.();
   show();
 
   return () => {

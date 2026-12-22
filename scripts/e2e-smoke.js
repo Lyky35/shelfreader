@@ -267,6 +267,44 @@ async function main() {
     `, { desc: 'chapter switch' });
     console.log('  ✓ chapter switching works');
 
+    // ---- read marks: per chapter + whole title (API level) ----
+    await cdp.eval(`(async () => {
+      const j = async (url) => (await fetch(url)).json();
+      const post = (url, body) => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+      let d = await j('/api/title/${comicId}');
+      const cid = d.chapters[0].id;
+      if (d.chapters[0].read) throw new Error('chapter unexpectedly read at start');
+      await post('/api/title/${comicId}/chapters/' + cid + '/read', { read: true });
+      d = await j('/api/title/${comicId}');
+      if (!d.chapters[0].read || d.chapters[1]?.read) throw new Error('chapter read mark not applied');
+      if (!d.title.progress.chapters_read.includes(cid)) throw new Error('chapters_read missing id');
+      await post('/api/title/${comicId}/chapters/' + cid + '/read', { read: false });
+      d = await j('/api/title/${comicId}');
+      if (d.chapters[0].read) throw new Error('chapter unmark failed');
+      await post('/api/title/${comicId}/finish');
+      d = await j('/api/title/${comicId}');
+      if (!d.title.progress.finished || d.title.progress.percent !== 100) throw new Error('finish failed');
+      if (!d.chapters.every((c) => c.read)) throw new Error('finish did not mark all chapters read');
+      await post('/api/title/${comicId}/reset');
+      d = await j('/api/title/${comicId}');
+      if (d.title.progress) throw new Error('mark-as-unread (reset) failed');
+    })()`);
+    console.log('  ✓ read marks: chapter toggle, finish marks all, unread clears');
+
+    // the detail page's chapter toggle reflects the same state
+    await cdp.eval(`location.hash = '#/title/${comicId}'`);
+    await cdp.waitFor(`document.querySelector('[data-chread]') !== null`, { desc: 'title detail' });
+    await cdp.eval(`document.querySelector('[data-chread]').click()`);
+    await cdp.waitFor(
+      `document.querySelector('[data-chread]').classList.contains('on')`,
+      { desc: 'chapter read toggle in UI' }
+    );
+    console.log('  ✓ detail page chapter toggle works');
+
     // ---- PDF reader ----
     await cdp.eval(`location.hash = '#/read/${ids['Field-Guide']}'`);
     await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, { desc: 'pdf canvas' });

@@ -27,8 +27,9 @@ export async function openReader(view, titleId) {
       </div>
       <div class="reader-extra" data-extra></div>
       <div class="reader-bar-actions" style="display:flex;gap:8px;">
+        <button class="btn small" data-act="chapread" title="Mark this chapter as read / unread">&#10003; Chapter</button>
         <button class="btn small" data-act="reset" title="Reset my progress for this title">&#x21ba;</button>
-        <button class="btn small" data-act="finish" title="Mark as finished">&#10003; Finished</button>
+        <button class="btn small" data-act="finish" title="Mark the whole title as read">&#10003; Finished</button>
       </div>
     </div>
     <div class="reader-progress"><div data-pbar></div></div>
@@ -110,6 +111,48 @@ export async function openReader(view, titleId) {
     ctx.chapterSelect = sel;
   }
 
+  // ---- per-chapter read marks ----
+  const readSet = new Set(title.progress?.chapters_read || []);
+  const chapReadBtn = root.querySelector('[data-act="chapread"]');
+
+  function currentChapter() {
+    if (ctx.chapterSelect) return chapters[Number(ctx.chapterSelect.value) - 1] || chapters[0];
+    return chapters[0];
+  }
+
+  function refreshChapterUI() {
+    const cur = currentChapter();
+    const on = readSet.has(cur.id);
+    chapReadBtn.classList.toggle('on', on);
+    chapReadBtn.title = on ? 'Unmark this chapter' : 'Mark this chapter as read';
+    if (ctx.chapterSelect) {
+      chapters.forEach((c, i) => {
+        ctx.chapterSelect.options[i].textContent = (readSet.has(c.id) ? '\u2713 ' : '') + c.title;
+      });
+    }
+  }
+
+  chapReadBtn.onclick = async () => {
+    const cur = currentChapter();
+    const nowRead = !readSet.has(cur.id);
+    try {
+      await api(`/api/title/${titleId}/chapters/${cur.id}/read`, {
+        method: 'POST',
+        body: { read: nowRead },
+      });
+      if (nowRead) readSet.add(cur.id);
+      else readSet.delete(cur.id);
+      refreshChapterUI();
+      toast(nowRead ? 'Chapter marked read \u2713' : 'Chapter unmarked.');
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  // format readers call this when they navigate to another chapter
+  ctx.syncChapterUI = refreshChapterUI;
+  refreshChapterUI();
+
   root.querySelector('[data-act="back"]').onclick = () => {
     flushSave();
     // go back where we came from (usually the title detail page)
@@ -122,6 +165,8 @@ export async function openReader(view, titleId) {
       await api(`/api/title/${titleId}/finish`, { method: 'POST' });
       ctx.discardSave();
       ctx.setProgress(100);
+      chapters.forEach((c) => readSet.add(c.id));
+      refreshChapterUI();
       toast('Marked as finished ✓');
     } catch (err) {
       toast(err.message);
@@ -134,6 +179,8 @@ export async function openReader(view, titleId) {
     try {
       await api(`/api/title/${titleId}/reset`, { method: 'POST' });
       ctx.setProgress(0);
+      readSet.clear();
+      refreshChapterUI();
       toast('Progress reset.');
     } catch (err) {
       toast(err.message);

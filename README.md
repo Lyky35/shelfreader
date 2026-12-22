@@ -224,8 +224,13 @@ untouched rather than filled with something unrelated.
   with `sendBeacon` when the tab closes.
 - Percent for multi-chapter titles is computed across all chapters, so the
   progress bar and "what's left" list stay meaningful across chapters.
-- **✓ Finished** marks a title done; **↺** clears your progress for it
-  without touching the files.
+- **✓ Mark as read** on a title marks every chapter read and finishes it;
+  **○ Mark as unread** clears that again. **↺ Reset** does the same for a
+  title you're partway through — your files are never touched.
+- Single **chapters** can be marked read (or unmarked) on their own: the
+  round ✓ toggles in the title page's chapter list, and **✓ Chapter** in
+  the reader marks the chapter you're on. Read chapters also get a ✓ in
+  the reader's chapter selector.
 
 ## Configuration
 

@@ -521,9 +521,10 @@ async function renderTitleDetail(id) {
         }
         <div class="td-actions">
           <a class="btn primary" href="#/read/${t.id}">${p && !p.finished ? '&#9654; Resume' : '&#9654; Read'}</a>
-          <button class="btn" data-fetchmeta title="Look up a description and cover on AniList / MangaDex / Open Library">&#x2b07; Fetch metadata</button>
-          ${p && !p.finished ? '<button class="btn" data-finish>&#10003; Finished</button>' : ''}
-          ${p ? '<button class="btn ghost" data-reset>&#x21ba; Reset</button>' : ''}
+          <button class="btn" data-fetchmeta title="Look up a description and cover online (Open Library, Wikipedia, &hellip;)">&#x2b07; Fetch metadata</button>
+          ${!p?.finished ? '<button class="btn" data-read>&#10003; Mark as read</button>' : ''}
+          ${p?.finished ? '<button class="btn" data-unread>&#9675; Mark as unread</button>' : ''}
+          ${p && !p.finished ? '<button class="btn ghost" data-reset>&#x21ba; Reset</button>' : ''}
         </div>
         <div class="td-desc">${
           t.description
@@ -538,9 +539,12 @@ async function renderTitleDetail(id) {
                  <ol>${chapters
                    .map(
                      (c) =>
-                       `<li><span>${esc(c.title)}</span><span class="dim">${
-                         c.page_count ? `${c.page_count} pages` : esc(c.kind)
-                       }</span></li>`
+                       `<li>
+                          <button class="ch-read${c.read ? ' on' : ''}" data-chread="${c.id}"
+      title="${c.read ? 'Mark this chapter as unread' : 'Mark this chapter as read'}">${c.read ? '&#10003;' : ''}</button>
+                          <span class="ch-title">${esc(c.title)}</span>
+                          <span class="dim">${c.page_count ? `${c.page_count} pages` : esc(c.kind)}</span>
+                        </li>`
                    )
                    .join('')}</ol>
                </div>`
@@ -568,15 +572,51 @@ async function renderTitleDetail(id) {
     }
   };
 
-  const finishBtn = view.querySelector('[data-finish]');
-  if (finishBtn) {
-    finishBtn.onclick = async () => {
+  const readBtn = view.querySelector('[data-read]');
+  if (readBtn) {
+    readBtn.onclick = async () => {
       try {
         await api(`/api/title/${t.id}/finish`, { method: 'POST' });
-        toast('Marked as finished ✓');
+        toast('Marked as read ✓');
         await renderTitleDetail(t.id);
       } catch (err) {
         toast(err.message);
+      }
+    };
+  }
+
+  const unreadBtn = view.querySelector('[data-unread]');
+  if (unreadBtn) {
+    unreadBtn.onclick = async () => {
+      if (!confirm('Mark this title as unread? Your progress and chapter marks are cleared.')) return;
+      try {
+        await api(`/api/title/${t.id}/reset`, { method: 'POST' });
+        toast('Marked as unread.');
+        await renderTitleDetail(t.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+
+  // per-chapter read toggles in the chapter list
+  for (const btn of view.querySelectorAll('[data-chread]')) {
+    btn.onclick = async () => {
+      const cid = btn.dataset.chread;
+      const nowRead = !btn.classList.contains('on');
+      btn.disabled = true;
+      try {
+        await api(`/api/title/${t.id}/chapters/${cid}/read`, {
+          method: 'POST',
+          body: { read: nowRead },
+        });
+        btn.classList.toggle('on', nowRead);
+        btn.innerHTML = nowRead ? '&#10003;' : '';
+        btn.title = nowRead ? 'Mark this chapter as unread' : 'Mark this chapter as read';
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
       }
     };
   }

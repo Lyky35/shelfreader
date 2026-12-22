@@ -65,6 +65,7 @@ db.exec(`
     percent    REAL NOT NULL DEFAULT 0,      -- 0..100 overall progress
     location   TEXT,                         -- resume hint (EPUB CFI, etc.)
     finished   INTEGER NOT NULL DEFAULT 0,
+    chapters_read TEXT,                      -- JSON array of chapter ids marked read
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, title_id)
   );
@@ -255,6 +256,10 @@ if (!titleCols.includes('description')) {
   db.exec('ALTER TABLE titles ADD COLUMN meta_source TEXT');
   db.exec('ALTER TABLE titles ADD COLUMN meta_ref TEXT');
   db.exec('ALTER TABLE titles ADD COLUMN meta_fetched_at INTEGER');
+}
+const progressCols = db.prepare('PRAGMA table_info(progress)').all().map((c) => c.name);
+if (!progressCols.includes('chapters_read')) {
+  db.exec('ALTER TABLE progress ADD COLUMN chapters_read TEXT');
 }
 
 export function transaction(fn) {
