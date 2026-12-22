@@ -1,0 +1,19 @@
+# dependencies
+node_modules/
+
+# local database & config
+data/
+config.json
+
+# logs
+*.log
+npm-debug.log*
+
+# user library content — keep the folder structure only
+library/**
+!library/Books/
+!library/Comics/
+!library/Manga/
+!library/Books/.gitkeep
+!library/Comics/.gitkeep
+!library/Manga/.gitkeep

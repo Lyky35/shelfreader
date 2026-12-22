@@ -1,0 +1,362 @@
+import { api, esc, toast, initials, debounce, kindLabel } from './util.js';
+
+const view = document.getElementById('view');
+const topbar = document.getElementById('topbar');
+
+let me = null;
+let activeReader = null;
+let categories = null; // cached category names
+const libState = { cat: 'all', status: 'all', sort: 'default', q: '' };
+
+// ---------------------------------------------------------------- router
+
+function parseHash() {
+  const h = location.hash.slice(1) || '/';
+  const [path, query] = h.split('?');
+  return { path, params: new URLSearchParams(query || '') };
+}
+
+function teardownReader() {
+  if (activeReader) {
+    try {
+      activeReader.destroy();
+    } catch {
+      // ignore
+    }
+    activeReader = null;
+  }
+  document.body.classList.remove('reading');
+}
+
+async function route() {
+  const { path, params } = parseHash();
+  teardownReader();
+  view.classList.remove('wide');
+
+  if (!me) {
+    topbar.hidden = true;
+    renderLogin();
+    return;
+  }
+
+  topbar.hidden = false;
+  document.getElementById('who').textContent = me.username;
+
+  if (/^\/read\/\d+$/.test(path)) {
+    view.innerHTML = '<div class="loading">Opening&hellip;</div>';
+    try {
+      const { openReader } = await import('./reader.js');
+      activeReader = await openReader(view, path.slice(6));
+      document.body.classList.add('reading');
+    } catch (err) {
+      view.innerHTML = `<div class="empty">Could not open this title.<br>${esc(err.message)}</div>`;
+    }
+    return;
+  }
+
+  const nav = path === '/library' ? 'library' : 'dashboard';
+  for (const a of topbar.querySelectorAll('nav a')) {
+    a.classList.toggle('active', a.dataset.nav === nav);
+  }
+
+  if (path === '/library') return renderLibrary(params);
+  return renderDashboard();
+}
+
+// ---------------------------------------------------------------- auth
+
+function renderLogin() {
+  let mode = 'login';
+  view.innerHTML = `
+    <div class="auth-wrap">
+      <h1>Shelfreader</h1>
+      <p class="sub">Your shelf. Your page. We remember where you stopped.</p>
+      <form data-form>
+        <label for="username">Username</label>
+        <input id="username" name="username" type="text" autocomplete="username" required minlength="3" maxlength="32">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required minlength="6">
+        <p class="auth-error" data-error></p>
+        <button class="btn primary" type="submit" data-submit>Log in</button>
+      </form>
+      <p class="auth-switch">
+        <span data-switch-text>No account yet?</span>
+        <button type="button" data-switch>Create one</button>
+      </p>
+    </div>`;
+
+  const form = view.querySelector('[data-form]');
+  const errEl = view.querySelector('[data-error]');
+  const submitBtn = view.querySelector('[data-submit]');
+  const switchBtn = view.querySelector('[data-switch]');
+  const switchText = view.querySelector('[data-switch-text]');
+
+  const setMode = (m) => {
+    mode = m;
+    submitBtn.textContent = m === 'login' ? 'Log in' : 'Create account';
+    switchText.textContent = m === 'login' ? 'No account yet?' : 'Already have an account?';
+    switchBtn.textContent = m === 'login' ? 'Create one' : 'Log in';
+    view.querySelector('#password').autocomplete = m === 'login' ? 'current-password' : 'new-password';
+    errEl.textContent = '';
+  };
+
+  switchBtn.onclick = () => setMode(mode === 'login' ? 'register' : 'login');
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    errEl.textContent = '';
+    submitBtn.disabled = true;
+    try {
+      const fd = new FormData(form);
+      const body = { username: fd.get('username'), password: fd.get('password') };
+      const res = await api(`/api/auth/${mode}`, { method: 'POST', body });
+      me = res.user;
+      location.hash = '#/';
+      await route();
+    } catch (err) {
+      errEl.textContent = err.message;
+    } finally {
+      submitBtn.disabled = false;
+    }
+  };
+}
+
+// ---------------------------------------------------------------- cards
+
+function progressLabel(t) {
+  const p = t.progress;
+  if (!p) return '';
+  if (p.finished) return '<span class="fin">✓ Finished</span>';
+  const pct = Math.round(p.percent || 0);
+  let where = '';
+  if (t.chapter_count > 1 && p.chapter_idx) {
+    where = `Ch. ${p.chapter_idx}${p.chapter_pages ? ` · p. ${p.page ?? '?'}/${p.chapter_pages}` : ''}`;
+  } else if (p.page) {
+    where = `Page ${p.page}`;
+  }
+  return `<span>${esc(where)}</span><span>${pct}%</span>`;
+}
+
+function cardHTML(t) {
+  const cover = t.has_cover
+    ? `<img loading="lazy" src="/api/title/${t.id}/cover" alt="">`
+    : `<span class="cover-ph">${esc(initials(t.title))}</span>`;
+  const p = t.progress;
+  let progressHTML = '';
+  if (p && !p.finished) {
+    progressHTML = `
+      <div class="card-progress">
+        <div class="pbar"><div style="width:${Math.min(100, Math.max(0, p.percent || 0))}%"></div></div>
+        <div class="plabel">${progressLabel(t)}</div>
+      </div>`;
+  } else if (p && p.finished) {
+    progressHTML = `
+      <div class="card-progress">
+        <div class="pbar done"><div style="width:100%"></div></div>
+        <div class="plabel">${progressLabel(t)}</div>
+      </div>`;
+  }
+  return `
+    <a class="card" href="#/read/${t.id}" title="${esc(t.title)}">
+      <div class="cover">${cover}</div>
+      <div class="card-body">
+        <div class="card-title">${esc(t.title)}</div>
+        <div class="card-meta">
+          <span class="badge">${esc(t.category)}</span>
+          <span class="badge">${esc(kindLabel(t))}</span>
+        </div>
+        ${progressHTML}
+      </div>
+    </a>`;
+}
+
+// ---------------------------------------------------------------- dashboard
+
+async function renderDashboard() {
+  view.innerHTML = '<div class="loading">Loading&hellip;</div>';
+  let s;
+  try {
+    s = await api('/api/stats');
+  } catch (err) {
+    view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    return;
+  }
+
+  const stat = (num, lbl) => `<div class="stat"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
+
+  view.innerHTML = `
+    <div class="page-head">
+      <h1>Dashboard</h1>
+      <span class="dim">${s.total} title${s.total === 1 ? '' : 's'} on the shelf</span>
+    </div>
+    <div class="stat-row">
+      ${stat(s.total, 'Titles')}
+      ${stat(s.unread, 'Unread')}
+      ${stat(s.reading, 'In progress')}
+      ${stat(s.finished, 'Finished')}
+    </div>
+    ${
+      s.continue_reading.length
+        ? `
+    <section class="block">
+      <h2>Continue reading <a href="#/library?status=reading">all in progress &rarr;</a></h2>
+      <div class="card-grid">${s.continue_reading.map(cardHTML).join('')}</div>
+    </section>`
+        : ''
+    }
+    ${
+      s.unread > 0
+        ? `<section class="block"><h2>What&rsquo;s left to read</h2>
+             <p class="dim">${s.unread} title${s.unread === 1 ? '' : 's'} untouched.
+             <a href="#/library?status=unread">Browse them &rarr;</a></p></section>`
+        : s.total === 0
+          ? `<div class="empty">Your library folders are empty.<br>
+               Drop books, comics or manga into <code>library/Books</code>, <code>library/Comics</code>
+               or <code>library/Manga</code>, then hit the &#x21bb; button above to rescan.</div>`
+          : ''
+    }`;
+}
+
+// ---------------------------------------------------------------- library
+
+async function renderLibrary(params) {
+  libState.cat = params.get('cat') || 'all';
+  libState.status = params.get('status') || 'all';
+  libState.sort = params.get('sort') || 'default';
+  libState.q = params.get('q') || '';
+
+  view.innerHTML = `
+    <div class="page-head">
+      <h1>Library</h1>
+      <span class="dim" data-count></span>
+    </div>
+    <div class="lib-controls">
+      <div class="tabs" data-tabs></div>
+      <select data-status title="Filter by status">
+        <option value="all">All statuses</option>
+        <option value="unread">Unread</option>
+        <option value="reading">In progress</option>
+        <option value="finished">Finished</option>
+      </select>
+      <select data-sort title="Sort by">
+        <option value="default">Title</option>
+        <option value="recent">Recently read</option>
+        <option value="newest">Newest added</option>
+      </select>
+      <input type="text" placeholder="Search titles&hellip;" data-search>
+    </div>
+    <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>`;
+
+  const tabsEl = view.querySelector('[data-tabs]');
+  const statusEl = view.querySelector('[data-status]');
+  const sortEl = view.querySelector('[data-sort]');
+  const searchEl = view.querySelector('[data-search]');
+  const gridEl = view.querySelector('[data-grid]');
+  const countEl = view.querySelector('[data-count]');
+
+  statusEl.value = libState.status;
+  sortEl.value = libState.sort;
+  searchEl.value = libState.q;
+
+  if (!categories) {
+    try {
+      const res = await api('/api/library');
+      categories = [...new Set(res.titles.map((t) => t.category))];
+    } catch {
+      categories = [];
+    }
+  }
+
+  const renderTabs = () => {
+    tabsEl.innerHTML = ['all', ...(categories || [])]
+      .map(
+        (c) =>
+          `<button data-cat="${esc(c)}" class="${libState.cat === c ? 'active' : ''}">${
+            c === 'all' ? 'All' : esc(c)
+          }</button>`
+      )
+      .join('');
+    for (const b of tabsEl.querySelectorAll('button')) {
+      b.onclick = () => {
+        libState.cat = b.dataset.cat;
+        renderTabs();
+        loadGrid();
+      };
+    }
+  };
+
+  async function loadGrid() {
+    gridEl.innerHTML = '<div class="loading">Loading&hellip;</div>';
+    const qs = new URLSearchParams();
+    if (libState.cat !== 'all') qs.set('category', libState.cat);
+    if (libState.status !== 'all') qs.set('status', libState.status);
+    if (libState.sort !== 'default') qs.set('sort', libState.sort);
+    if (libState.q) qs.set('q', libState.q);
+    try {
+      const res = await api(`/api/library?${qs}`);
+      countEl.textContent = `${res.titles.length} title${res.titles.length === 1 ? '' : 's'}`;
+      gridEl.innerHTML = res.titles.length
+        ? res.titles.map(cardHTML).join('')
+        : '<div class="empty">Nothing matches these filters.</div>';
+    } catch (err) {
+      gridEl.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  statusEl.onchange = () => {
+    libState.status = statusEl.value;
+    loadGrid();
+  };
+  sortEl.onchange = () => {
+    libState.sort = sortEl.value;
+    loadGrid();
+  };
+  const debouncedSearch = debounce(() => {
+    libState.q = searchEl.value.trim();
+    loadGrid();
+  }, 300);
+  searchEl.oninput = debouncedSearch;
+
+  renderTabs();
+  await loadGrid();
+}
+
+// ---------------------------------------------------------------- boot
+
+document.getElementById('logoutBtn').onclick = async () => {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // ignore
+  }
+  me = null;
+  location.hash = '#/';
+  await route();
+};
+
+document.getElementById('rescanBtn').onclick = async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await api('/api/rescan', { method: 'POST' });
+    toast(`Rescanned: ${res.summary.titles} new title(s), ${res.summary.removed} removed.`);
+    categories = null;
+    await route();
+  } catch (err) {
+    toast(`Rescan failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+async function init() {
+  try {
+    me = (await api('/api/me')).user;
+  } catch {
+    me = null;
+  }
+  window.addEventListener('hashchange', route);
+  await route();
+}
+
+init();

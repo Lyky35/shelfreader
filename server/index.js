@@ -1,0 +1,452 @@
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { config } from './config.js';
+import { q } from './db.js';
+import { scanLibrary, chapterImages, zipImages, openZip } from './scanner.js';
+import {
+  hashPassword,
+  verifyPassword,
+  createSession,
+  destroySession,
+  parseCookies,
+  setSessionCookie,
+  clearSessionCookie,
+  requireAuth,
+} from './auth.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+const app = express();
+
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
+
+// ---------- vendor libraries (served to the browser from node_modules) ----------
+app.use(
+  '/vendor/pdfjs',
+  express.static(path.join(ROOT, 'node_modules', 'pdfjs-dist', 'build'), { maxAge: '7d' })
+);
+app.use(
+  '/vendor/epubjs',
+  express.static(path.join(ROOT, 'node_modules', 'epubjs', 'dist'), { maxAge: '7d' })
+);
+// epub.js's browser build expects JSZip on window
+app.use(
+  '/vendor/jszip',
+  express.static(path.join(ROOT, 'node_modules', 'jszip', 'dist'), { maxAge: '7d' })
+);
+
+// ---------- helpers ----------
+
+const CONTENT_TYPES = {
+  '.pdf': 'application/pdf',
+  '.epub': 'application/epub+zip',
+  '.txt': 'text/plain; charset=utf-8',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+};
+
+function sendImage(res, filePath) {
+  res.type(CONTENT_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
+  res.sendFile(filePath);
+}
+
+function getTitle(id) {
+  return q.get('SELECT * FROM titles WHERE id = ?', Number(id));
+}
+
+function getChapter(id) {
+  return q.get('SELECT * FROM chapters WHERE id = ?', Number(id));
+}
+
+function getProgress(userId, titleId) {
+  return q.get(
+    `SELECT p.*, c.title AS chapter_title, c.idx AS chapter_idx
+       FROM progress p LEFT JOIN chapters c ON c.id = p.chapter_id
+      WHERE p.user_id = ? AND p.title_id = ?`,
+    userId,
+    titleId
+  );
+}
+
+function titleWithProgress(title, userId) {
+  if (!title) return null;
+  const progress = getProgress(userId, title.id);
+  return {
+    id: title.id,
+    category: title.category,
+    title: title.title,
+    kind: title.kind,
+    chapter_count: title.chapter_count,
+    page_count: title.page_count,
+    added_at: title.added_at,
+    has_cover: !!title.cover,
+    progress: progress
+      ? {
+          chapter_id: progress.chapter_id,
+          chapter_title: progress.chapter_title,
+          chapter_idx: progress.chapter_idx,
+          page: progress.page,
+          percent: progress.percent,
+          finished: !!progress.finished,
+          updated_at: progress.updated_at,
+        }
+      : null,
+  };
+}
+
+// ---------- auth ----------
+
+app.post('/api/auth/register', (req, res) => {
+  const { username, password } = req.body || {};
+  if (typeof username !== 'string' || !/^[a-zA-Z0-9_-]{3,32}$/.test(username)) {
+    return res
+      .status(400)
+      .json({ error: 'Username must be 3-32 characters: letters, numbers, _ or -.' });
+  }
+  if (typeof password !== 'string' || password.length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+  }
+  if (q.get('SELECT id FROM users WHERE username = ?', username)) {
+    return res.status(409).json({ error: 'That username is already taken.' });
+  }
+  const result = q.run('INSERT INTO users (username, pass_hash, created_at) VALUES (?, ?, ?)',
+    username, hashPassword(password), Date.now());
+  const session = createSession(Number(result.lastInsertRowid));
+  setSessionCookie(res, session.token, session.expiresAt);
+  res.json({ user: { id: Number(result.lastInsertRowid), username } });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { username, password } = req.body || {};
+  const user =
+    typeof username === 'string' ? q.get('SELECT * FROM users WHERE username = ?', username) : null;
+  if (!user || !verifyPassword(String(password ?? ''), user.pass_hash)) {
+    return res.status(401).json({ error: 'Wrong username or password.' });
+  }
+  const session = createSession(user.id);
+  setSessionCookie(res, session.token, session.expiresAt);
+  res.json({ user: { id: user.id, username: user.username } });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const cookies = parseCookies(req);
+  destroySession(cookies.shelfreader_session);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.get('/api/me', requireAuth, (req, res) => {
+  res.json({ user: { id: req.user.id, username: req.user.username } });
+});
+
+// ---------- library ----------
+
+app.get('/api/library', requireAuth, (req, res) => {
+  const { category, q: search, status } = req.query;
+  let sql = `
+    SELECT t.*, p.page, p.percent, p.finished, p.updated_at AS progress_updated,
+           p.chapter_id AS prog_chapter_id,
+           c.title AS current_chapter, c.idx AS current_chapter_idx, c.page_count AS chapter_pages
+      FROM titles t
+      LEFT JOIN progress p ON p.title_id = t.id AND p.user_id = ?
+      LEFT JOIN chapters c ON c.id = p.chapter_id
+     WHERE 1=1`;
+  const params = [req.user.id];
+  if (category && category !== 'all') {
+    sql += ' AND t.category = ?';
+    params.push(category);
+  }
+  if (search) {
+    sql += ' AND t.title LIKE ?';
+    params.push(`%${search}%`);
+  }
+  if (status === 'finished') sql += ' AND p.finished = 1';
+  else if (status === 'reading') sql += ' AND p.finished = 0 AND p.percent > 0';
+  else if (status === 'unread') sql += ' AND (p.title_id IS NULL OR p.percent = 0)';
+
+  sql +=
+    req.query.sort === 'recent'
+      ? ' ORDER BY COALESCE(p.updated_at, 0) DESC, t.title COLLATE NOCASE'
+      : req.query.sort === 'newest'
+        ? ' ORDER BY t.added_at DESC, t.title COLLATE NOCASE'
+        : ' ORDER BY t.category, t.title COLLATE NOCASE';
+
+  const rows = q.all(sql, ...params).map((t) => ({
+    id: t.id,
+    category: t.category,
+    title: t.title,
+    kind: t.kind,
+    chapter_count: t.chapter_count,
+    page_count: t.page_count,
+    added_at: t.added_at,
+    has_cover: !!t.cover,
+    progress: t.progress_updated
+      ? {
+          chapter_id: t.prog_chapter_id,
+          chapter_title: t.current_chapter,
+          chapter_idx: t.current_chapter_idx,
+          chapter_pages: t.chapter_pages,
+          page: t.page,
+          percent: t.percent,
+          finished: !!t.finished,
+          updated_at: t.progress_updated,
+        }
+      : null,
+  }));
+  res.json({ titles: rows });
+});
+
+app.get('/api/title/:id', requireAuth, (req, res) => {
+  const title = getTitle(req.params.id);
+  if (!title) return res.status(404).json({ error: 'Not found.' });
+  const chapters = q
+    .all('SELECT id, idx, title, kind, page_count FROM chapters WHERE title_id = ? ORDER BY idx', title.id)
+    .map((c) => ({ id: c.id, idx: c.idx, title: c.title, kind: c.kind, page_count: c.page_count }));
+  res.json({ title: titleWithProgress(title, req.user.id), chapters });
+});
+
+// Both PUT and POST are accepted; POST lets the reader flush progress with
+// navigator.sendBeacon when the page unloads.
+function saveProgressHandler(req, res) {
+  const title = getTitle(req.params.id);
+  if (!title) return res.status(404).json({ error: 'Not found.' });
+
+  const body = req.body || {};
+  let chapterId = null;
+  if (body.chapter_id != null) {
+    const chapter = getChapter(body.chapter_id);
+    if (!chapter || chapter.title_id !== title.id) {
+      return res.status(400).json({ error: 'Invalid chapter.' });
+    }
+    chapterId = chapter.id;
+  }
+
+  let page = Number.isFinite(body.page) ? Math.max(1, Math.floor(body.page)) : null;
+  let percent = Number.isFinite(body.percent) ? Math.min(100, Math.max(0, body.percent)) : 0;
+  const location = typeof body.location === 'string' ? body.location.slice(0, 2000) : null;
+  const finished = body.finished ? 1 : 0;
+
+  const existing = getProgress(req.user.id, title.id);
+  const now = Date.now();
+  if (existing) {
+    q.run(
+      `UPDATE progress SET chapter_id=?, page=?, percent=?, location=?, finished=?, updated_at=?
+        WHERE user_id=? AND title_id=?`,
+      chapterId,
+      page,
+      percent,
+      location,
+      finished,
+      now,
+      req.user.id,
+      title.id
+    );
+  } else {
+    q.run(
+      `INSERT INTO progress (user_id, title_id, chapter_id, page, percent, location, finished, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      req.user.id,
+      title.id,
+      chapterId,
+      page,
+      percent,
+      location,
+      finished,
+      now
+    );
+  }
+  res.json({ ok: true, progress: getProgress(req.user.id, title.id) });
+}
+app.put('/api/title/:id/progress', requireAuth, saveProgressHandler);
+app.post('/api/title/:id/progress', requireAuth, saveProgressHandler);
+
+app.post('/api/title/:id/finish', requireAuth, (req, res) => {
+  const title = getTitle(req.params.id);
+  if (!title) return res.status(404).json({ error: 'Not found.' });
+  const last = q.get('SELECT id FROM chapters WHERE title_id = ? ORDER BY idx DESC LIMIT 1', title.id);
+  q.run(
+    `INSERT INTO progress (user_id, title_id, chapter_id, page, percent, location, finished, updated_at)
+     VALUES (?, ?, ?, NULL, 100, NULL, 1, ?)
+     ON CONFLICT(user_id, title_id) DO UPDATE SET
+       percent = 100, finished = 1, updated_at = excluded.updated_at`,
+    req.user.id,
+    title.id,
+    last ? last.id : null,
+    Date.now()
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/title/:id/reset', requireAuth, (req, res) => {
+  const title = getTitle(req.params.id);
+  if (!title) return res.status(404).json({ error: 'Not found.' });
+  q.run('DELETE FROM progress WHERE user_id = ? AND title_id = ?', req.user.id, title.id);
+  res.json({ ok: true });
+});
+
+app.get('/api/stats', requireAuth, (req, res) => {
+  const total = q.get('SELECT COUNT(*) AS n FROM titles').n;
+  const mine = q.get(
+    `SELECT
+        COUNT(*) AS started,
+        SUM(CASE WHEN finished = 1 THEN 1 ELSE 0 END) AS finished,
+        SUM(CASE WHEN finished = 0 AND percent > 0 THEN 1 ELSE 0 END) AS reading
+       FROM progress WHERE user_id = ?`,
+    req.user.id
+  );
+  const continueReading = q
+    .all(
+      `SELECT t.*, p.page, p.percent, p.updated_at AS progress_updated,
+              p.chapter_id AS prog_chapter_id,
+              c.title AS current_chapter, c.idx AS current_chapter_idx, c.page_count AS chapter_pages
+         FROM progress p
+         JOIN titles t ON t.id = p.title_id
+         LEFT JOIN chapters c ON c.id = p.chapter_id
+        WHERE p.user_id = ? AND p.finished = 0
+        ORDER BY p.updated_at DESC LIMIT 8`,
+      req.user.id
+    )
+    .map((t) => ({
+      id: t.id,
+      category: t.category,
+      title: t.title,
+      kind: t.kind,
+      chapter_count: t.chapter_count,
+      page_count: t.page_count,
+      has_cover: !!t.cover,
+      progress: {
+        chapter_id: t.prog_chapter_id,
+        chapter_title: t.current_chapter,
+        chapter_idx: t.current_chapter_idx,
+        chapter_pages: t.chapter_pages,
+        page: t.page,
+        percent: t.percent,
+        finished: false,
+        updated_at: t.progress_updated,
+      },
+    }));
+  res.json({
+    total,
+    started: mine.started || 0,
+    reading: mine.reading || 0,
+    finished: mine.finished || 0,
+    unread: total - (mine.started || 0),
+    continue_reading: continueReading,
+  });
+});
+
+app.post('/api/rescan', requireAuth, (req, res) => {
+  const summary = scanLibrary();
+  res.json({ ok: true, summary });
+});
+
+// ---------- content serving ----------
+
+app.get('/api/title/:id/cover', requireAuth, (req, res) => {
+  const title = getTitle(req.params.id);
+  if (!title || !title.cover) return res.status(404).send();
+  let spec;
+  try {
+    spec = JSON.parse(title.cover);
+  } catch {
+    return res.status(404).send();
+  }
+  if (spec.file) {
+    if (!fs.existsSync(spec.file)) return res.status(404).send();
+    return sendImage(res, spec.file);
+  }
+  if (spec.zip && spec.entry) {
+    try {
+      const zip = openZip(spec.zip);
+      const entry = zip.getEntry(spec.entry);
+      if (!entry) return res.status(404).send();
+      res.type(CONTENT_TYPES[path.extname(spec.entry).toLowerCase()] || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.send(entry.getData());
+    } catch {
+      return res.status(404).send();
+    }
+  }
+  res.status(404).send();
+});
+
+app.get('/api/chapter/:id/file', requireAuth, (req, res) => {
+  const chapter = getChapter(req.params.id);
+  if (!chapter || !['pdf', 'epub', 'txt'].includes(chapter.kind)) {
+    return res.status(404).json({ error: 'No file for this chapter.' });
+  }
+  if (!fs.existsSync(chapter.path)) return res.status(410).json({ error: 'File missing on disk.' });
+  res.type(CONTENT_TYPES[path.extname(chapter.path).toLowerCase()] || 'application/octet-stream');
+  res.sendFile(chapter.path);
+});
+
+app.get('/api/chapter/:id/page/:n', requireAuth, (req, res) => {
+  const chapter = getChapter(req.params.id);
+  if (!chapter) return res.status(404).json({ error: 'Not found.' });
+  const n = Number(req.params.n);
+  if (!Number.isInteger(n) || n < 1) return res.status(400).json({ error: 'Bad page number.' });
+
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+
+  if (chapter.kind === 'images') {
+    const names = chapterImages(chapter.path);
+    if (n > names.length) return res.status(404).json({ error: 'Page out of range.' });
+    return sendImage(res, path.join(chapter.path, names[n - 1]));
+  }
+
+  if (chapter.kind === 'cbz') {
+    const names = zipImages(chapter.path);
+    if (n > names.length) return res.status(404).json({ error: 'Page out of range.' });
+    try {
+      const zip = openZip(chapter.path);
+      const entry = zip.getEntry(names[n - 1]);
+      if (!entry) return res.status(404).json({ error: 'Page missing inside archive.' });
+      res.type(CONTENT_TYPES[path.extname(names[n - 1]).toLowerCase()] || 'application/octet-stream');
+      return res.send(entry.getData());
+    } catch {
+      return res.status(500).json({ error: 'Could not read archive.' });
+    }
+  }
+
+  res.status(400).json({ error: 'This chapter type has no pages.' });
+});
+
+// ---------- app shell ----------
+
+app.use(express.static(path.join(ROOT, 'public')));
+app.use((req, res) => {
+  if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Not found.' });
+  res.sendFile(path.join(ROOT, 'public', 'index.html'));
+});
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (!res.headersSent) res.status(500).json({ error: 'Internal server error.' });
+});
+
+// ---------- boot ----------
+
+// Make sure the default category folders exist on first run.
+for (const cat of config.defaultCategories) {
+  fs.mkdirSync(path.join(config.libraryDir, cat), { recursive: true });
+}
+
+const summary = scanLibrary();
+console.log(
+  `Library scan: ${summary.categories} categories, ${summary.titles} new titles, ` +
+    `${summary.chapters} new chapters, ${summary.removed} removed.`
+);
+
+app.listen(config.port, () => {
+  console.log(`Shelfreader listening on http://localhost:${config.port}`);
+  console.log(`Library: ${config.libraryDir}`);
+});

@@ -1,0 +1,33 @@
+{
+  "name": "shelfreader",
+  "version": "1.0.0",
+  "description": "A plain, self-hosted reader for books, comics and manga that remembers exactly where you left off — per user, per chapter, per page.",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "samples": "node scripts/make-samples.js"
+  },
+  "keywords": [
+    "reader",
+    "comic",
+    "manga",
+    "ebook",
+    "pdf",
+    "epub",
+    "cbz",
+    "self-hosted"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "epubjs": "^0.3.93",
+    "express": "^5.1.0",
+    "jszip": "^3.10.1",
+    "pdfjs-dist": "^6.5.438"
+  }
+}

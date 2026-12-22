@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shelfreader</title>
+  <meta name="description" content="A plain, self-hosted reader for books, comics and manga that remembers where you left off.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%234f46e5'/%3E%3Cpath d='M9 8h6a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H9zM23 8h-6a3 3 0 0 0-3 3v13a2 2 0 0 1 2-2h7z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar" hidden>
+      <a class="brand" href="#/">
+        <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect width="32" height="32" rx="6" fill="currentColor" opacity="0.15"/><path d="M9 8h6a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H9zM23 8h-6a3 3 0 0 0-3 3v13a2 2 0 0 1 2-2h7z" fill="currentColor"/></svg>
+        <span>Shelfreader</span>
+      </a>
+      <nav>
+        <a href="#/" data-nav="dashboard">Dashboard</a>
+        <a href="#/library" data-nav="library">Library</a>
+      </nav>
+      <div class="userbox">
+        <span id="who" class="dim"></span>
+        <button id="rescanBtn" class="btn-icon" title="Rescan library folders">&#x21bb;</button>
+        <button id="logoutBtn" class="btn ghost small">Log out</button>
+      </div>
+    </header>
+    <main id="view"><div class="loading">Loading&hellip;</div></main>
+  </div>
+  <div id="toast" hidden></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

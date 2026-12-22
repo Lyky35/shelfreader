@@ -1,0 +1,306 @@
+#!/usr/bin/env node
+/**
+ * Headless-browser smoke test for Shelfreader, driven over the Chrome
+ * DevTools Protocol (no external dependencies — uses Node's built-in
+ * WebSocket client).
+ *
+ * It registers a user through the UI, visits the dashboard/library, opens
+ * the comic, PDF and EPUB readers, turns a page and verifies that the
+ * progress was persisted server-side.
+ *
+ * Requirements:
+ *   - Shelfreader already running (npm start)
+ *   - a Chromium-based browser on PATH
+ *
+ * Usage: node scripts/e2e-smoke.js [baseUrl]
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, execSync } from 'node:child_process';
+
+const BASE = (process.argv[2] || 'http://localhost:3000').replace(/\/$/, '');
+const SHOTS = process.env.E2E_SHOTS || path.join(os.tmpdir(), 'shelfreader-shots');
+const PORT = 9333;
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function findBin() {
+  for (const b of ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable']) {
+    try {
+      execSync(`command -v ${b}`, { stdio: 'ignore' });
+      return b;
+    } catch {
+      // try next
+    }
+  }
+  throw new Error('No Chromium-based browser found on PATH.');
+}
+
+// ---------------------------------------------------------------- CDP client
+
+class CDP {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.handlers = [];
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : ev.data.toString());
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(`${msg.error.message}`));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        for (const h of this.handlers) h(msg);
+      }
+    };
+  }
+  send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  on(handler) {
+    this.handlers.push(handler);
+  }
+  async eval(expression) {
+    const res = await this.send('Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`Page threw: ${res.exceptionDetails.exception?.description || res.exceptionDetails.text}`);
+    }
+    return res.result?.value;
+  }
+  async waitFor(expression, { timeout = 20000, desc } = {}) {
+    const start = Date.now();
+    let last;
+    while (Date.now() - start < timeout) {
+      try {
+        last = await this.eval(expression);
+      } catch {
+        last = false;
+      }
+      if (last === true) return;
+      await delay(250);
+    }
+    throw new Error(`Timed out waiting for: ${desc || expression} (last value: ${JSON.stringify(last)})`);
+  }
+  async screenshot(name) {
+    const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
+    const file = path.join(SHOTS, name);
+    fs.writeFileSync(file, Buffer.from(data, 'base64'));
+    console.log(`  📸 ${file}`);
+  }
+}
+
+// ---------------------------------------------------------------- main
+
+async function main() {
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const bin = findBin();
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'shelfreader-e2e-'));
+
+  const proc = spawn(
+    bin,
+    [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      `--remote-debugging-port=${PORT}`,
+      `--user-data-dir=${profile}`,
+      '--window-size=1280,860',
+      'about:blank',
+    ],
+    { stdio: 'ignore' }
+  );
+
+  const problems = [];
+  let ws;
+  try {
+    // wait for the debug endpoint
+    let target = null;
+    for (let i = 0; i < 60 && !target; i++) {
+      await delay(500);
+      try {
+        const res = await fetch(`http://127.0.0.1:${PORT}/json/new?about:blank`, { method: 'PUT' });
+        if (res.ok) target = await res.json();
+      } catch {
+        // not up yet
+      }
+    }
+    if (!target) throw new Error('Could not start Chromium with remote debugging.');
+
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = () => reject(new Error('WebSocket connect failed'));
+    });
+
+    const cdp = new CDP(ws);
+    cdp.on((msg) => {
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const d = msg.params.exceptionDetails;
+        problems.push(`UNCAUGHT: ${d.exception?.description || d.text}`);
+      }
+      if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+        const text = msg.params.args?.map((a) => a.value ?? a.description).join(' ') || 'console.error';
+        problems.push(`CONSOLE ERROR: ${text}`);
+      }
+    });
+
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1280,
+      height: 860,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    console.log(`E2E against ${BASE}`);
+
+    // ---- login page ----
+    await cdp.send('Page.navigate', { url: BASE });
+    await cdp.waitFor(`document.querySelector('[data-form]') !== null`, { desc: 'login form' });
+    await cdp.screenshot('01-login.png');
+
+    // ---- register through the UI ----
+    const username = `e2e${Date.now() % 1000000}`;
+    await cdp.eval(`document.querySelector('[data-switch]').click()`);
+    await cdp.eval(`
+      document.querySelector('#username').value = '${username}';
+      document.querySelector('#password').value = 'e2e-secret';
+      document.querySelector('[data-form]').requestSubmit();
+    `);
+    await cdp.waitFor(`document.querySelector('.stat-row') !== null`, { desc: 'dashboard' });
+    const statCount = await cdp.eval(`document.querySelectorAll('.stat-row .stat').length`);
+    if (statCount !== 4) throw new Error(`Expected 4 stat cards, got ${statCount}`);
+    await cdp.screenshot('02-dashboard.png');
+    console.log(`  ✓ registered ${username}, dashboard rendered`);
+
+    // ---- library ----
+    await cdp.eval(`location.hash = '#/library'`);
+    await cdp.waitFor(`document.querySelectorAll('.card-grid .card').length >= 7`, {
+      desc: 'library cards',
+    });
+    await cdp.waitFor(
+      `[...document.querySelectorAll('.cover img')].some(i => i.complete && i.naturalWidth > 0)`,
+      { desc: 'a cover image to load' }
+    );
+    await cdp.screenshot('03-library.png');
+    console.log('  ✓ library rendered with covers');
+
+    // ---- comic reader (Kitsune-Tales) ----
+    const ids = await cdp.eval(
+      `(async () => (await (await fetch('/api/library')).json()).titles.reduce((m, t) => (m[t.title] = t.id, m), {}))()`
+    );
+    const comicId = ids['Kitsune-Tales'];
+    if (!comicId) throw new Error('Kitsune-Tales not found in library');
+    await cdp.eval(`location.hash = '#/read/${comicId}'`);
+    await cdp.waitFor(`document.querySelector('.comic-img') !== null`, { desc: 'comic reader' });
+    await cdp.waitFor(`
+      (() => { const i = document.querySelector('.comic-img'); return i && i.complete && i.naturalWidth > 0; })()
+    `, { desc: 'first page image loaded' });
+    await cdp.screenshot('04-comic-reader.png');
+
+    // turn a page with the keyboard and verify progress is persisted
+    const before = await cdp.eval(`Number(document.querySelector('[data-cur]').textContent)`);
+    await cdp.eval(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
+    await cdp.waitFor(
+      `Number(document.querySelector('[data-cur]').textContent) === ${before + 1}`,
+      { desc: 'page advance' }
+    );
+    await delay(900); // let the debounced save land
+    const savedPage = await cdp.eval(
+      `(async () => (await (await fetch('/api/title/${comicId}')).json()).title.progress.page)()`
+    );
+    if (savedPage !== before + 1) {
+      throw new Error(`Progress not persisted: expected page ${before + 1}, server says ${savedPage}`);
+    }
+    console.log(`  ✓ comic reader: page ${before} → ${before + 1}, progress persisted`);
+
+    // jump to the next chapter via the selector
+    await cdp.eval(`
+      (() => {
+        const sel = document.querySelector('.reader-extra select');
+        sel.value = '2';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()
+    `);
+    await cdp.waitFor(`
+      document.querySelector('[data-cur]').textContent === '1' &&
+      document.querySelector('.reader-sub').textContent.includes('Chapter 2')
+    `, { desc: 'chapter switch' });
+    console.log('  ✓ chapter switching works');
+
+    // ---- PDF reader ----
+    await cdp.eval(`location.hash = '#/read/${ids['Field-Guide']}'`);
+    await cdp.waitFor(`document.querySelector('.pdf-stage canvas') !== null`, { desc: 'pdf canvas' });
+    await cdp.waitFor(
+      `(() => { const c = document.querySelector('.pdf-stage canvas'); return c && c.width > 100; })()`,
+      { desc: 'pdf page rendered' }
+    );
+    const pdfTotal = await cdp.eval(`document.querySelector('[data-tot]').textContent`);
+    if (pdfTotal !== '4') throw new Error(`Expected 4 PDF pages, got ${pdfTotal}`);
+    await cdp.screenshot('05-pdf-reader.png');
+    console.log('  ✓ pdf reader rendered (4 pages)');
+
+    // ---- EPUB reader ----
+    await cdp.eval(`location.hash = '#/read/${ids['Example-Novel']}'`);
+    await cdp.waitFor(`document.querySelector('.epub-stage iframe') !== null`, { desc: 'epub iframe' });
+    await delay(1500); // let epub.js lay out + generate locations
+    await cdp.screenshot('06-epub-reader.png');
+    const epubPct = await cdp.eval(`document.querySelector('[data-loc]').textContent`);
+    if (!/%$/.test(epubPct)) throw new Error(`EPUB percentage not shown: "${epubPct}"`);
+    console.log(`  ✓ epub reader rendered (${epubPct})`);
+
+    // ---- TXT reader ----
+    await cdp.eval(`location.hash = '#/read/${ids['Short-Story']}'`);
+    await cdp.waitFor(
+      `document.querySelector('.txt-view')?.textContent.includes('Lighthouse')`,
+      { desc: 'txt content' }
+    );
+    await cdp.screenshot('07-txt-reader.png');
+    console.log('  ✓ txt reader rendered');
+
+    // ---- dashboard reflects progress ----
+    await cdp.eval(`location.hash = '#/'`);
+    await cdp.waitFor(
+      `document.body.textContent.includes('Continue reading')`,
+      { desc: 'continue-reading section' }
+    );
+    await cdp.screenshot('08-dashboard-progress.png');
+    console.log('  ✓ dashboard shows continue-reading');
+
+    console.log('\nE2E PASSED ✅');
+    if (problems.length) {
+      console.log(`\n${problems.length} page problem(s) observed:`);
+      for (const p of [...new Set(problems)]) console.log(`  - ${p}`);
+    }
+  } catch (err) {
+    console.error(`\nE2E FAILED ❌\n  ${err.message}`);
+    if (problems.length) {
+      console.log('Page problems:');
+      for (const p of [...new Set(problems)]) console.log(`  - ${p}`);
+    }
+    process.exitCode = 1;
+  } finally {
+    try {
+      ws?.close();
+    } catch {
+      // ignore
+    }
+    proc.kill('SIGKILL');
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+main();
