@@ -164,6 +164,14 @@ library. Only then:
    (unless `AUTO_METADATA=false`) and looks them up, also one at a time
    with the same pause. Results and errors are logged (`[metadata] …`).
 
+Titles that are **still being written to** — a copy or download in progress,
+anything under them touched within `STABLE_WINDOW_MS` (default **60 s**) —
+are skipped instead of ingested half-written, and re-checked automatically
+in "settle passes" once things quiet down (`[scan] skipped Manga/X — last
+change 3s ago, still writing?`). Removals are deferred the same way while
+the library is being reorganised, so a half-finished move can't wipe
+reading progress. (`STABLE_WINDOW_MS=0` disables both.)
+
 The HTTP thread never does the parsing or the lookups itself, so the site
 stays fully responsive throughout. ↻ just asks the worker to run again.
 
@@ -219,6 +227,7 @@ Environment variables or a `config.json` in the project root (env wins):
 | `SESSION_DAYS`   | `30`           | login session lifetime           |
 | `GROUP_FOLDERS`  | (empty)        | comma-separated folder names that are always groupings, e.g. `letters,numbers` |
 | `TITLE_DELAY_MS` | `1000`         | pause between titles while the scan / metadata workers run |
+| `STABLE_WINDOW_MS` | `60000`      | titles changed within this window count as "still being written" — skipped, then auto re-checked; `0` disables |
 | `AUTO_METADATA`  | `true`         | look up description + cover automatically for scanned titles |
 
 ```json

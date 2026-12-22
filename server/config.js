@@ -31,6 +31,10 @@ export const config = {
   // Pause between titles during the background scan / metadata passes
   // (ms). The site stays responsive; this only paces the workers.
   titleDelayMs: Number(process.env.TITLE_DELAY_MS ?? fileConfig.titleDelayMs ?? 1000),
+  // Titles whose files changed within this window (ms) count as "still being
+  // written to" (an active copy/download): the scan skips them and re-checks
+  // them in settle passes once things quiet down. STABLE_WINDOW_MS=0 disables.
+  stableWindowMs: Number(process.env.STABLE_WINDOW_MS ?? fileConfig.stableWindowMs ?? 60000),
   // Automatically look up description+cover for titles that have none,
   // right after they are scanned. AUTO_METADATA=false disables it.
   autoMetadata: String(process.env.AUTO_METADATA ?? fileConfig.autoMetadata ?? 'true') !== 'false',

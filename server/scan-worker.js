@@ -34,6 +34,30 @@ const delayMs =
         case 'removed':
           log('scan', `removed  ${ev.title} — no longer on disk`);
           break;
+        case 'skipped':
+          log(
+            'scan',
+            `skipped  ${ev.category}/${ev.title} — last change ` +
+              `${ev.ageMs < 0 ? 'in the future (clock skew?)' : `${Math.round(ev.ageMs / 1000)}s ago`}, still writing?`
+          );
+          break;
+        case 'settle':
+          log(
+            'scan',
+            `settle pass ${ev.pass}/${ev.maxPasses}: waiting ${Math.round(ev.waitMs / 1000)}s, ` +
+              `then re-checking ${ev.count} skipped title(s)`
+          );
+          break;
+        case 'gone':
+          log('scan', `dropped  "${ev.title}" (${ev.category}) — no longer readable as a title`);
+          break;
+        case 'deferred-removals':
+          log(
+            'scan',
+            `not removing ${ev.count} title(s) from ${ev.category} — ` +
+              `library changed ${Math.round(ev.ageMs / 1000)}s ago`
+          );
+          break;
         case 'title-error':
           // full query + error are in error.log; keep the scan going
           logError('scan', `could not record "${ev.title}" (${ev.category}) — skipped`, ev.error);

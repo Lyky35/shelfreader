@@ -18,6 +18,43 @@ const base = (name) => path.basename(name, path.extname(name));
  *  the library is mounted somewhere else (host path vs container path). */
 const relPath = (abs) => path.relative(config.libraryDir, abs);
 
+/** mtime of p itself (not its contents); 0 when unreadable. */
+function ownMtime(p) {
+  try {
+    return fs.statSync(p).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Newest mtime at or below `p`: the path's own mtime plus everything under it
+ * (recursed, dotfiles skipped, symlinked dirs not followed, depth capped).
+ * Used to tell whether something is still being written to — any file touched
+ * within the stability window means "not yet".
+ */
+function newestMtime(p) {
+  let newest = ownMtime(p);
+  const walk = (dir, depth) => {
+    if (depth > 8) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      const m = ownMtime(full);
+      if (m > newest) newest = m;
+      if (e.isDirectory() && !e.isSymbolicLink()) walk(full, depth + 1);
+    }
+  };
+  walk(p, 0);
+  return newest;
+}
+
 function isImageFile(name) {
   return IMAGE_EXTS.has(ext(name));
 }
@@ -274,6 +311,137 @@ async function* iterTitles(dir, category, subcat) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// How many times the scan re-checks titles it skipped as "still being
+// written" before giving up (each re-check waits STABLE_WINDOW_MS first).
+const MAX_SETTLE_PASSES = 5;
+
+/**
+ * Upsert one title + its chapters in a single short transaction, updating the
+ * summary counters. Retry/locking handling and transaction.log live in db.js;
+ * this throws only when the title still cannot be written after the db layer's
+ * retries — the caller then reports it and moves on.
+ */
+function ingestTitle(info, category, summary) {
+  const absPath = path.normalize(info.fullPath);
+  const dbPath = relPath(absPath);
+  return transaction(() => {
+    let title = q.get(
+      'SELECT id FROM titles WHERE category = ? AND path IN (?, ?)',
+      category,
+      dbPath,
+      absPath
+    );
+    const action = title ? 'updated' : 'added';
+    if (title) {
+      // Metadata-fetched covers live in DATA_DIR and must survive rescans:
+      // when the folder has no cover of its own, keep the downloaded one.
+      let newCover = info.cover;
+      if (!newCover) {
+        const prev = q.get('SELECT cover FROM titles WHERE id = ?', title.id);
+        try {
+          if (prev?.cover && JSON.parse(prev.cover).data) newCover = prev.cover;
+        } catch {
+          // unreadable old spec — replace it with the library value
+        }
+      }
+      q.run(
+        'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
+        info.title,
+        info.subcat,
+        info.kind,
+        newCover,
+        info.pageCount,
+        info.chapters.length,
+        dbPath,
+        title.id
+      );
+    } else {
+      const res = q.run(
+        `INSERT INTO titles (category, title, subcat, path, kind, cover, page_count, chapter_count, added_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        category,
+        info.title,
+        info.subcat,
+        dbPath,
+        info.kind,
+        info.cover,
+        info.pageCount,
+        info.chapters.length,
+        Date.now()
+      );
+      title = { id: Number(res.lastInsertRowid) };
+      summary.titles++;
+    }
+
+    // Upsert chapters, drop stale ones
+    const keepChapterPaths = new Set();
+    for (const c of info.chapters) {
+      const abs = path.normalize(c.fullPath);
+      keepChapterPaths.add(abs);
+      keepChapterPaths.add(relPath(abs));
+    }
+    for (const old of q.all('SELECT id, path FROM chapters WHERE title_id = ?', title.id)) {
+      if (!keepChapterPaths.has(old.path)) q.run('DELETE FROM chapters WHERE id = ?', old.id);
+    }
+
+    info.chapters.forEach((c, i) => {
+      const cAbs = path.normalize(c.fullPath);
+      const cPath = relPath(cAbs);
+      const row = q.get(
+        'SELECT id FROM chapters WHERE title_id = ? AND path IN (?, ?)',
+        title.id,
+        cPath,
+        cAbs
+      );
+      if (row) {
+        q.run(
+          'UPDATE chapters SET idx=?, title=?, kind=?, page_count=?, path=? WHERE id=?',
+          i + 1,
+          c.title,
+          c.kind,
+          c.pageCount,
+          cPath,
+          row.id
+        );
+      } else {
+        q.run(
+          'INSERT INTO chapters (title_id, idx, title, kind, path, page_count) VALUES (?, ?, ?, ?, ?, ?)',
+          title.id,
+          i + 1,
+          c.title,
+          c.kind,
+          cPath,
+          c.pageCount
+        );
+        summary.chapters++;
+      }
+    });
+
+    return { id: title.id, action };
+  });
+}
+
+/**
+ * Re-derive title info for a path the scan skipped as "still being written".
+ * The folder or file may have changed (or disappeared) since it was first
+ * seen; null means it is no longer a readable title.
+ */
+function rederiveSkipped(s) {
+  let st;
+  try {
+    st = fs.statSync(s.path);
+  } catch {
+    return null; // gone
+  }
+  if (st.isDirectory()) return folderTitle(s.path, s.category, s.subcat || '');
+  const name = path.basename(s.path);
+  const e = ext(name);
+  if (CBZ_EXTS.has(e) || FILE_KINDS[e]) {
+    return { ...singleFileTitle(path.dirname(s.path), { name }), category: s.category, subcat: s.subcat || null };
+  }
+  return null; // no longer a title file
+}
+
 /**
  * Scan the library root, streaming events while the work happens. Every
  * top-level directory is a category (Books, Comics, Manga, ...). Below a
@@ -286,13 +454,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * is parsed gently. The caller (a worker thread) decides what to do with
  * the events — typically: log them and push them to connected browsers.
  *
+ * Titles that are still being written to (a copy/download in progress —
+ * something under them changed within config.stableWindowMs) are skipped
+ * instead of ingested half-written, and re-checked in "settle passes" after
+ * the scan, once things quiet down. Removals are deferred while the library
+ * is being reorganised, so a half-finished move can't wipe reading progress.
+ *
  * Events:
  *   { type: 'start',    categories: string[] }
  *   { type: 'category', name: string }
  *   { type: 'title',    action: 'added'|'updated', id, title, category,
  *                        subcat, chapterCount, pageCount, hasCover }
+ *   { type: 'skipped',  title, category, subcat, path, ageMs }
+ *   { type: 'settle',   pass, maxPasses, count, waitMs }
+ *   { type: 'gone',     title, category, path }
+ *   { type: 'deferred-removals', category, count, ageMs }
+ *   { type: 'title-error', title, category, error }
  *   { type: 'removed',  id, title }
- *   { type: 'done',     summary: { categories, titles, chapters, removed } }
+ *   { type: 'done',     summary: { categories, titles, chapters, removed,
+ *                                  skipped } }
  */
 export async function* scanLibraryStream(delayMs = 0) {
   const root = config.libraryDir;
@@ -313,7 +493,8 @@ export async function* scanLibraryStream(delayMs = 0) {
     categories = [];
   }
 
-  const summary = { categories: 0, titles: 0, chapters: 0, removed: 0 };
+  const summary = { categories: 0, titles: 0, chapters: 0, removed: 0, skipped: 0 };
+  const skippedTitles = []; // titles still being written — re-checked after the pass
   yield { type: 'start', categories };
 
   for (const category of categories) {
@@ -333,106 +514,35 @@ export async function* scanLibraryStream(delayMs = 0) {
       keepPaths.add(absPath);
       keepPaths.add(dbPath);
 
-      // Upsert title + its chapters in one short transaction per title.
+      // Still being written to (an active copy/download)? Leave it alone for
+      // now — the settle passes below re-check it once things quiet down.
+      // Its paths stay in keepPaths so an existing row is not removed either.
+      if (config.stableWindowMs > 0) {
+        const ageMs = Date.now() - newestMtime(absPath);
+        if (ageMs < config.stableWindowMs) {
+          skippedTitles.push({
+            path: absPath,
+            category,
+            subcat: info.subcat || null,
+            title: info.title,
+          });
+          yield {
+            type: 'skipped',
+            title: info.title,
+            category,
+            subcat: info.subcat || null,
+            path: absPath,
+            ageMs,
+          };
+          continue; // nothing written — no pacing pause needed
+        }
+      }
+
       // A title that still cannot be written after the db layer's retries is
       // reported and skipped — one bad title must not end the scan.
       let outcome;
       try {
-        outcome = transaction(() => {
-          let title = q.get(
-            'SELECT id FROM titles WHERE category = ? AND path IN (?, ?)',
-            category,
-            dbPath,
-            absPath
-          );
-          const action = title ? 'updated' : 'added';
-          if (title) {
-            // Metadata-fetched covers live in DATA_DIR and must survive rescans:
-            // when the folder has no cover of its own, keep the downloaded one.
-            let newCover = info.cover;
-            if (!newCover) {
-              const prev = q.get('SELECT cover FROM titles WHERE id = ?', title.id);
-              try {
-                if (prev?.cover && JSON.parse(prev.cover).data) newCover = prev.cover;
-              } catch {
-                // unreadable old spec — replace it with the library value
-              }
-            }
-            q.run(
-              'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
-              info.title,
-              info.subcat,
-              info.kind,
-              newCover,
-              info.pageCount,
-              info.chapters.length,
-              dbPath,
-              title.id
-            );
-          } else {
-            const res = q.run(
-              `INSERT INTO titles (category, title, subcat, path, kind, cover, page_count, chapter_count, added_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              category,
-              info.title,
-              info.subcat,
-              dbPath,
-              info.kind,
-              info.cover,
-              info.pageCount,
-              info.chapters.length,
-              Date.now()
-            );
-            title = { id: Number(res.lastInsertRowid) };
-            summary.titles++;
-          }
-
-          // Upsert chapters, drop stale ones
-          const keepChapterPaths = new Set();
-          for (const c of info.chapters) {
-            const abs = path.normalize(c.fullPath);
-            keepChapterPaths.add(abs);
-            keepChapterPaths.add(relPath(abs));
-          }
-          for (const old of q.all('SELECT id, path FROM chapters WHERE title_id = ?', title.id)) {
-            if (!keepChapterPaths.has(old.path)) q.run('DELETE FROM chapters WHERE id = ?', old.id);
-          }
-
-          info.chapters.forEach((c, i) => {
-            const cAbs = path.normalize(c.fullPath);
-            const cPath = relPath(cAbs);
-            const row = q.get(
-              'SELECT id FROM chapters WHERE title_id = ? AND path IN (?, ?)',
-              title.id,
-              cPath,
-              cAbs
-            );
-            if (row) {
-              q.run(
-                'UPDATE chapters SET idx=?, title=?, kind=?, page_count=?, path=? WHERE id=?',
-                i + 1,
-                c.title,
-                c.kind,
-                c.pageCount,
-                cPath,
-                row.id
-              );
-            } else {
-              q.run(
-                'INSERT INTO chapters (title_id, idx, title, kind, path, page_count) VALUES (?, ?, ?, ?, ?, ?)',
-                title.id,
-                i + 1,
-                c.title,
-                c.kind,
-                cPath,
-                c.pageCount
-              );
-              summary.chapters++;
-            }
-          });
-
-          return { id: title.id, action };
-        });
+        outcome = ingestTitle(info, category, summary);
       } catch (err) {
         // the db layer already wrote the failing query to error.log
         yield { type: 'title-error', title: info.title, category, error: err.message };
@@ -457,24 +567,98 @@ export async function* scanLibraryStream(delayMs = 0) {
       if (delayMs > 0) await sleep(delayMs);
     }
 
-    for (const old of existing) {
-      if (!keepPaths.has(old.path)) {
-        q.run('DELETE FROM titles WHERE id = ?', old.id);
-        summary.removed++;
-        yield { type: 'removed', id: old.id, title: old.title };
+    // Removals only when the category directory has been quiet for the
+    // stability window: a library that is being reorganised right now must
+    // not lose titles (and their reading progress) to a half-finished move.
+    const catAgeMs = Date.now() - ownMtime(catDir);
+    if (config.stableWindowMs > 0 && catAgeMs < config.stableWindowMs) {
+      const doomed = existing.filter((old) => !keepPaths.has(old.path));
+      if (doomed.length) {
+        yield { type: 'deferred-removals', category, count: doomed.length, ageMs: catAgeMs };
+      }
+    } else {
+      for (const old of existing) {
+        if (!keepPaths.has(old.path)) {
+          q.run('DELETE FROM titles WHERE id = ?', old.id);
+          summary.removed++;
+          yield { type: 'removed', id: old.id, title: old.title };
+        }
       }
     }
     summary.categories++;
   }
 
-  // Titles whose whole category directory disappeared
+  // Titles whose whole category directory disappeared — also deferred while
+  // the library root is being reorganised.
   const allCats = q.all('SELECT DISTINCT category FROM titles');
+  const rootAgeMs = Date.now() - ownMtime(root);
+  const rootQuiet = config.stableWindowMs <= 0 || rootAgeMs >= config.stableWindowMs;
   for (const { category } of allCats) {
     if (!categories.includes(category)) {
-      const res = q.run('DELETE FROM titles WHERE category = ?', category);
-      summary.removed += res.changes;
+      if (rootQuiet) {
+        const res = q.run('DELETE FROM titles WHERE category = ?', category);
+        summary.removed += res.changes;
+      } else {
+        const { c } = q.get('SELECT COUNT(*) AS c FROM titles WHERE category = ?', category);
+        yield { type: 'deferred-removals', category, count: c, ageMs: rootAgeMs };
+      }
     }
   }
+
+  // ---- settle passes --------------------------------------------------------
+  // Titles that were still being written when the scan reached them are
+  // re-checked after the stability window — up to MAX_SETTLE_PASSES times —
+  // so a copy/download finishing shortly after a scan still lands on the
+  // shelf without a manual rescan.
+  let pending = skippedTitles;
+  for (let pass = 1; pass <= MAX_SETTLE_PASSES && pending.length; pass++) {
+    yield {
+      type: 'settle',
+      pass,
+      maxPasses: MAX_SETTLE_PASSES,
+      count: pending.length,
+      waitMs: config.stableWindowMs,
+    };
+    await sleep(config.stableWindowMs);
+    const still = [];
+    for (const s of pending) {
+      const ageMs = Date.now() - newestMtime(s.path);
+      if (ageMs < config.stableWindowMs) {
+        yield { type: 'skipped', title: s.title, category: s.category, subcat: s.subcat, path: s.path, ageMs };
+        still.push(s);
+        continue;
+      }
+      const info = rederiveSkipped(s);
+      if (!info) {
+        // moved, removed, or reorganised into a grouping while we waited
+        yield { type: 'gone', title: s.title, category: s.category, path: s.path };
+        continue;
+      }
+      let outcome;
+      try {
+        outcome = ingestTitle(info, s.category, summary);
+      } catch (err) {
+        // the db layer already wrote the failing query to error.log
+        yield { type: 'title-error', title: info.title, category: s.category, error: err.message };
+        if (delayMs > 0) await sleep(delayMs);
+        continue;
+      }
+      yield {
+        type: 'title',
+        action: outcome.action,
+        id: outcome.id,
+        title: info.title,
+        category: s.category,
+        subcat: info.subcat,
+        chapterCount: info.chapters.length,
+        pageCount: info.pageCount,
+        hasCover: !!info.cover,
+      };
+      if (delayMs > 0) await sleep(delayMs);
+    }
+    pending = still;
+  }
+  summary.skipped = pending.length; // still being written after all passes
 
   yield { type: 'done', summary };
 }

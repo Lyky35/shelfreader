@@ -104,12 +104,17 @@ function handleScanEvent(ev) {
     scheduleGridRefresh();
   } else if (ev.type === 'removed') {
     scheduleGridRefresh();
+  } else if (ev.type === 'settle') {
+    showScanBadge(
+      `Library settling — re-checking ${ev.count} title${ev.count === 1 ? '' : 's'} ` +
+        `(pass ${ev.pass}/${ev.maxPasses})…`
+    );
   } else if (ev.type === 'done') {
     hideScanBadge();
-    toast(
-      `Scan done: ${ev.summary.titles} new title${ev.summary.titles === 1 ? '' : 's'}, ` +
-        `${ev.summary.removed} removed.`
-    );
+    const s = ev.summary;
+    const bits = [`${s.titles} new title${s.titles === 1 ? '' : 's'}`, `${s.removed} removed`];
+    if (s.skipped) bits.push(`${s.skipped} still writing`);
+    toast(`Scan done: ${bits.join(', ')}.`);
     categories = null;
     if (parseHash().path === '/') route(); // dashboard counts changed
     else scheduleGridRefresh();

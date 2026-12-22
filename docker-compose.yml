@@ -22,6 +22,7 @@ services:
       # SESSION_DAYS: "30"
       # GROUP_FOLDERS: "letters,numbers"   # folder names always treated as groupings
       # TITLE_DELAY_MS: "1000"             # pause between titles while scanning/fetching metadata
+      # STABLE_WINDOW_MS: "60000"          # titles changed within this window are skipped as "still being written", then auto re-checked
       # AUTO_METADATA: "true"              # auto-lookup description+cover for new titles
     restart: unless-stopped
     healthcheck:
