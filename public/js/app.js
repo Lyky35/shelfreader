@@ -113,6 +113,10 @@ function handleScanEvent(ev) {
     categories = null;
     if (parseHash().path === '/') route(); // dashboard counts changed
     else scheduleGridRefresh();
+  } else if (ev.type === 'exit') {
+    // normal completion already toasted via 'done'; this catches crashes
+    hideScanBadge();
+    if (!ev.ok) toast(`Scan error: ${ev.error}`);
   } else if (ev.type === 'error') {
     hideScanBadge();
     toast(`Scan error: ${ev.message}`);
