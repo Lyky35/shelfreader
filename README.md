@@ -39,6 +39,21 @@ No tracking, no telemetry, no DRM dance — your files, your server.
 
 ## Quick start
 
+### Docker (recommended)
+
+```bash
+docker compose up -d --build
+# open http://localhost:3000
+```
+
+Your library folder is mounted read-only at `/library` (default: `./library`,
+override with `SR_LIBRARY=/path/to/books` in a `.env`); the SQLite DB with all
+accounts and reading positions lives in `./data`. See [DEPLOY.md](DEPLOY.md)
+for running it on another machine, pulling the prebuilt
+`ghcr.io/lyky35/shelfreader` image, or day-2 operations.
+
+### From source
+
 Requires **Node.js ≥ 22.5** (uses the built-in `node:sqlite`).
 
 ```bash

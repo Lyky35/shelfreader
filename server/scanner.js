@@ -14,6 +14,10 @@ const nat = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity
 const ext = (name) => path.extname(name).toLowerCase();
 const base = (name) => path.basename(name, path.extname(name));
 
+/** Paths in the DB are library-relative so the database keeps working when
+ *  the library is mounted somewhere else (host path vs container path). */
+const relPath = (abs) => path.relative(config.libraryDir, abs);
+
 function isImageFile(name) {
   return IMAGE_EXTS.has(ext(name));
 }
@@ -60,7 +64,7 @@ function folderCover(dir) {
     return null;
   }
   const hit = entries.find((n) => !n.startsWith('.') && COVER_NAMES.test(n));
-  return hit ? JSON.stringify({ file: path.join(dir, hit) }) : null;
+  return hit ? JSON.stringify({ file: relPath(path.join(dir, hit)) }) : null;
 }
 
 /** Cover spec JSON for a cbz: a cover.* entry, else the first image. */
@@ -68,7 +72,7 @@ function zipCover(zipPath) {
   const names = listZipImages(zipPath);
   if (!names.length) return null;
   const cover = names.find((n) => path.basename(n).match(COVER_NAMES));
-  return JSON.stringify({ zip: zipPath, entry: cover || names[0] });
+  return JSON.stringify({ zip: relPath(zipPath), entry: cover || names[0] });
 }
 
 /**
@@ -161,7 +165,11 @@ function singleFileTitle(dir, entry) {
  */
 export function scanLibrary() {
   const root = config.libraryDir;
-  fs.mkdirSync(root, { recursive: true });
+  try {
+    fs.mkdirSync(root, { recursive: true });
+  } catch {
+    // read-only library mount — the directory must already exist
+  }
 
   let categories;
   try {
@@ -216,20 +224,31 @@ export function scanLibrary() {
         }
 
         if (!info) continue;
-        const normPath = path.normalize(info.fullPath);
-        keepPaths.add(normPath);
+        // Store library-relative paths; keep both forms around so rows written
+        // by older versions (absolute paths) still match and are migrated in
+        // place instead of being deleted (which would wipe reading progress).
+        const absPath = path.normalize(info.fullPath);
+        const dbPath = relPath(absPath);
+        keepPaths.add(absPath);
+        keepPaths.add(dbPath);
 
         // Upsert title
-        let title = q.get('SELECT id FROM titles WHERE category = ? AND path = ?', category, normPath);
+        let title = q.get(
+          'SELECT id FROM titles WHERE category = ? AND path IN (?, ?)',
+          category,
+          dbPath,
+          absPath
+        );
         const now = Date.now();
         if (title) {
           q.run(
-            'UPDATE titles SET title=?, kind=?, cover=?, page_count=?, chapter_count=? WHERE id=?',
+            'UPDATE titles SET title=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
             info.title,
             info.kind,
             info.cover,
             info.pageCount,
             info.chapters.length,
+            dbPath,
             title.id
           );
         } else {
@@ -238,7 +257,7 @@ export function scanLibrary() {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             category,
             info.title,
-            normPath,
+            dbPath,
             info.kind,
             info.cover,
             info.pageCount,
@@ -250,21 +269,33 @@ export function scanLibrary() {
         }
 
         // Upsert chapters, drop stale ones
-        const keepChapterPaths = new Set(info.chapters.map((c) => path.normalize(c.fullPath)));
+        const keepChapterPaths = new Set();
+        for (const c of info.chapters) {
+          const abs = path.normalize(c.fullPath);
+          keepChapterPaths.add(abs);
+          keepChapterPaths.add(relPath(abs));
+        }
         for (const old of q.all('SELECT id, path FROM chapters WHERE title_id = ?', title.id)) {
           if (!keepChapterPaths.has(old.path)) q.run('DELETE FROM chapters WHERE id = ?', old.id);
         }
 
         info.chapters.forEach((c, i) => {
-          const cPath = path.normalize(c.fullPath);
-          let row = q.get('SELECT id FROM chapters WHERE title_id = ? AND path = ?', title.id, cPath);
+          const cAbs = path.normalize(c.fullPath);
+          const cPath = relPath(cAbs);
+          let row = q.get(
+            'SELECT id FROM chapters WHERE title_id = ? AND path IN (?, ?)',
+            title.id,
+            cPath,
+            cAbs
+          );
           if (row) {
             q.run(
-              'UPDATE chapters SET idx=?, title=?, kind=?, page_count=? WHERE id=?',
+              'UPDATE chapters SET idx=?, title=?, kind=?, page_count=?, path=? WHERE id=?',
               i + 1,
               c.title,
               c.kind,
               c.pageCount,
+              cPath,
               row.id
             );
           } else {

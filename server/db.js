@@ -31,7 +31,7 @@ db.exec(`
     title         TEXT NOT NULL,
     path          TEXT NOT NULL,
     kind          TEXT NOT NULL,             -- pdf | epub | txt | cbz | folder
-    cover         TEXT,                      -- JSON: {"file":abs} or {"zip":abs,"entry":name}
+    cover         TEXT,                      -- JSON: {"file":rel} or {"zip":rel,"entry":name}; paths are library-relative
     page_count    INTEGER,                   -- total pages when known (image/cbz content)
     chapter_count INTEGER NOT NULL DEFAULT 0,
     added_at      INTEGER NOT NULL,
@@ -43,7 +43,7 @@ db.exec(`
     title_id   INTEGER NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
     idx        INTEGER NOT NULL,             -- 1-based reading order
     title      TEXT NOT NULL,
-    path       TEXT NOT NULL,                -- file (pdf/epub/txt/cbz) or directory (images)
+    path       TEXT NOT NULL,                -- file (pdf/epub/txt/cbz) or directory (images); library-relative
     kind       TEXT NOT NULL,                -- pdf | epub | txt | cbz | images
     page_count INTEGER,                      -- image count for cbz/images, null otherwise
     UNIQUE(title_id, path)

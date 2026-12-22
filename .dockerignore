@@ -1,0 +1,10 @@
+.git/
+.github/
+data/
+library/
+node_modules/
+screenshots/
+scripts/
+*.md
+.env
+config.json

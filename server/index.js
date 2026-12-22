@@ -76,6 +76,11 @@ function getProgress(userId, titleId) {
   );
 }
 
+/** DB paths are library-relative so the database survives the library being
+ *  mounted somewhere else (host path vs container path). Absolute paths from
+ *  older versions are used as-is. */
+const libPath = (p) => (path.isAbsolute(p) ? p : path.join(config.libraryDir, p));
+
 function titleWithProgress(title, userId) {
   if (!title) return null;
   const progress = getProgress(userId, title.id);
@@ -360,12 +365,13 @@ app.get('/api/title/:id/cover', requireAuth, (req, res) => {
     return res.status(404).send();
   }
   if (spec.file) {
-    if (!fs.existsSync(spec.file)) return res.status(404).send();
-    return sendImage(res, spec.file);
+    const file = libPath(spec.file);
+    if (!fs.existsSync(file)) return res.status(404).send();
+    return sendImage(res, file);
   }
   if (spec.zip && spec.entry) {
     try {
-      const zip = openZip(spec.zip);
+      const zip = openZip(libPath(spec.zip));
       const entry = zip.getEntry(spec.entry);
       if (!entry) return res.status(404).send();
       res.type(CONTENT_TYPES[path.extname(spec.entry).toLowerCase()] || 'application/octet-stream');
@@ -383,9 +389,10 @@ app.get('/api/chapter/:id/file', requireAuth, (req, res) => {
   if (!chapter || !['pdf', 'epub', 'txt'].includes(chapter.kind)) {
     return res.status(404).json({ error: 'No file for this chapter.' });
   }
-  if (!fs.existsSync(chapter.path)) return res.status(410).json({ error: 'File missing on disk.' });
-  res.type(CONTENT_TYPES[path.extname(chapter.path).toLowerCase()] || 'application/octet-stream');
-  res.sendFile(chapter.path);
+  const filePath = libPath(chapter.path);
+  if (!fs.existsSync(filePath)) return res.status(410).json({ error: 'File missing on disk.' });
+  res.type(CONTENT_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
+  res.sendFile(filePath);
 });
 
 app.get('/api/chapter/:id/page/:n', requireAuth, (req, res) => {
@@ -395,18 +402,19 @@ app.get('/api/chapter/:id/page/:n', requireAuth, (req, res) => {
   if (!Number.isInteger(n) || n < 1) return res.status(400).json({ error: 'Bad page number.' });
 
   res.setHeader('Cache-Control', 'private, max-age=3600');
+  const chapterPath = libPath(chapter.path);
 
   if (chapter.kind === 'images') {
-    const names = chapterImages(chapter.path);
+    const names = chapterImages(chapterPath);
     if (n > names.length) return res.status(404).json({ error: 'Page out of range.' });
-    return sendImage(res, path.join(chapter.path, names[n - 1]));
+    return sendImage(res, path.join(chapterPath, names[n - 1]));
   }
 
   if (chapter.kind === 'cbz') {
-    const names = zipImages(chapter.path);
+    const names = zipImages(chapterPath);
     if (n > names.length) return res.status(404).json({ error: 'Page out of range.' });
     try {
-      const zip = openZip(chapter.path);
+      const zip = openZip(chapterPath);
       const entry = zip.getEntry(names[n - 1]);
       if (!entry) return res.status(404).json({ error: 'Page missing inside archive.' });
       res.type(CONTENT_TYPES[path.extname(names[n - 1]).toLowerCase()] || 'application/octet-stream');
@@ -436,8 +444,14 @@ app.use((err, req, res, next) => {
 // ---------- boot ----------
 
 // Make sure the default category folders exist on first run.
+// (Skipped silently when the library is mounted read-only — they must then
+// already exist in the mount.)
 for (const cat of config.defaultCategories) {
-  fs.mkdirSync(path.join(config.libraryDir, cat), { recursive: true });
+  try {
+    fs.mkdirSync(path.join(config.libraryDir, cat), { recursive: true });
+  } catch {
+    // read-only library mount; nothing to create
+  }
 }
 
 const summary = scanLibrary();
