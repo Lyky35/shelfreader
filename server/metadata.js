@@ -4,7 +4,8 @@ import { config } from './config.js';
 import { q } from './db.js';
 
 /**
- * Metadata lookup for titles: description + cover, from free public APIs
+ * Metadata lookup for titles: description, cover, genres and — where the
+ * source carries one — a rating, from free public APIs
  * (no keys needed, except optional ComicVine). Once fetched, everything is
  * stored in the SQLite DB and covers in DATA_DIR/covers/, so the shelf works
  * offline afterwards.
@@ -162,6 +163,7 @@ async function searchAnilist(query) {
             description(asHtml: false)
             coverImage { extraLarge large }
             genres
+            meanScore
           }
         }
       }`,
@@ -175,6 +177,9 @@ async function searchAnilist(query) {
     description: stripHtml(m.description) || null,
     coverUrl: m.coverImage?.extraLarge || m.coverImage?.large || null,
     genres: Array.isArray(m.genres) ? m.genres : [],
+    // `rating`, not `score` — `score` is the internal 0-3 title-match score
+    // used for ranking below; this is AniList's mean user rating, 0-100.
+    rating: Number.isFinite(m.meanScore) ? m.meanScore : null,
     source: 'anilist',
     ref: String(m.id),
   }));
@@ -403,10 +408,10 @@ function sourcesFor(t) {
 }
 
 /**
- * Fetch description + cover for one title. Updates the DB and returns
- * { description, has_cover, meta_source } — or null when no source had a
- * plausible match. Existing covers are never overwritten; a fetched cover
- * only fills in titles that have none.
+ * Fetch description, cover, genres and rating for one title. Updates the DB
+ * and returns { description, has_cover, meta_source, genres, rating } — or
+ * null when no source had a plausible match. Existing covers are never
+ * overwritten; a fetched cover only fills in titles that have none.
  *
  * The first plausible match wins, but when it has no description the chain
  * continues looking for one: a short synopsis from a later source beats
@@ -457,13 +462,21 @@ export async function fetchMetadata(titleId) {
   let genresJson = t.genres || null;
   if (foundGenres?.length) genresJson = JSON.stringify(foundGenres.slice(0, 8));
 
+  // Rating: same rule as genres — the match's own rating wins, and a fetch
+  // that found none keeps what was stored before. AniList is the only source
+  // with a user rating today, so non-manga titles usually just keep null.
+  const foundRating = candidates.find((c) => c.rating != null)?.rating ?? null;
+  let rating = Number.isFinite(t.meta_score) ? t.meta_score : null;
+  if (foundRating != null) rating = foundRating;
+
   q.run(
-    'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=?, genres=? WHERE id=?',
+    'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=?, genres=?, meta_score=? WHERE id=?',
     description,
     source,
     candidates[0].ref,
     Date.now(),
     genresJson,
+    rating,
     t.id
   );
 
@@ -479,5 +492,6 @@ export async function fetchMetadata(titleId) {
     meta_source: source,
     matched: candidates[0].matchTitle,
     genres: genresJson ? JSON.parse(genresJson) : [],
+    rating,
   };
 }

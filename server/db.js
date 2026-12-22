@@ -48,6 +48,7 @@ db.exec(`
     meta_ref      TEXT,                      -- id of the matched entry on that service
     meta_fetched_at INTEGER,
     genres        TEXT,                      -- JSON array of genre tags from the metadata source
+    meta_score    INTEGER,                   -- mean user rating 0-100 where a source provides one (AniList)
     UNIQUE(category, path)
   );
 
@@ -276,6 +277,9 @@ if (!titleCols.includes('description')) {
 }
 if (!titleCols.includes('genres')) {
   db.exec('ALTER TABLE titles ADD COLUMN genres TEXT');
+}
+if (!titleCols.includes('meta_score')) {
+  db.exec('ALTER TABLE titles ADD COLUMN meta_score INTEGER');
 }
 const progressCols = db.prepare('PRAGMA table_info(progress)').all().map((c) => c.name);
 if (!progressCols.includes('chapters_read')) {

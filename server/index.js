@@ -133,6 +133,7 @@ function titleWithProgress(title, userId) {
     has_cover: !!title.cover,
     description: title.description || null,
     meta_source: title.meta_source || null,
+    meta_score: Number.isFinite(title.meta_score) ? title.meta_score : null,
     genres: parseGenres(title.genres),
     progress: progress
       ? {
@@ -242,7 +243,10 @@ app.get('/api/library', requireAuth, (req, res) => {
       ? ' ORDER BY COALESCE(p.updated_at, 0) DESC, t.title COLLATE NOCASE, t.id'
       : req.query.sort === 'newest'
         ? ' ORDER BY t.added_at DESC, t.title COLLATE NOCASE, t.id'
-        : ' ORDER BY t.category, t.title COLLATE NOCASE, t.id';
+        : req.query.sort === 'rating'
+          ? // rated titles first, best score first; unrated titles last
+            ' ORDER BY (t.meta_score IS NULL), t.meta_score DESC, t.title COLLATE NOCASE, t.id'
+          : ' ORDER BY t.category, t.title COLLATE NOCASE, t.id';
 
   const rows = q
     .all(
@@ -264,6 +268,7 @@ app.get('/api/library', requireAuth, (req, res) => {
       page_count: t.page_count,
       added_at: t.added_at,
       has_cover: !!t.cover,
+      meta_score: Number.isFinite(t.meta_score) ? t.meta_score : null,
       genres: parseGenres(t.genres),
       progress: t.progress_updated
         ? {
@@ -470,6 +475,7 @@ app.get('/api/stats', requireAuth, (req, res) => {
       chapter_count: t.chapter_count,
       page_count: t.page_count,
       has_cover: !!t.cover,
+      meta_score: Number.isFinite(t.meta_score) ? t.meta_score : null,
       progress: {
         chapter_id: t.prog_chapter_id,
         chapter_title: t.current_chapter,
@@ -539,11 +545,13 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
 // /api/metadata/status for progress. Already-queued titles are deduplicated.
 // Titles that matched a source before but got no synopsis are retried too —
 // the chain now includes Wikipedia, which knows far more than the
-// book/comic databases alone.
+// book/comic databases alone. Manga without a rating are picked up as well,
+// so an existing library fills in its scores without touching anything else.
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   const targets = q.all(
     `SELECT id FROM titles
       WHERE description IS NULL OR description = ''
+         OR (category = 'Manga' AND meta_score IS NULL)
       ORDER BY category, title`
   );
   resetMetaJob();

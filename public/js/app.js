@@ -271,6 +271,7 @@ function cardHTML(t) {
         <div class="card-meta">
           <span class="badge">${esc(t.category)}</span>
           <span class="badge">${esc(kindLabel(t))}</span>
+          ${t.meta_score != null ? `<span class="badge score" title="Mean user rating, 0–100 (AniList)">&#9733; ${t.meta_score}</span>` : ''}
         </div>
         ${progressHTML}
       </div>
@@ -352,10 +353,11 @@ async function renderLibrary(params) {
         <option value="default">Title</option>
         <option value="recent">Recently read</option>
         <option value="newest">Newest added</option>
+        <option value="rating">Rating</option>
       </select>
       <input type="text" placeholder="Search titles&hellip;" data-search>
       <button class="btn" data-fetchall
-        title="Download descriptions, covers and genres (AniList / MangaDex / Open Library) for titles missing them">&#x2b07; Metadata</button>
+        title="Download descriptions, covers, genres and manga ratings (AniList / MangaDex / Open Library) for titles missing them">&#x2b07; Metadata</button>
     </div>
     <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>
     <div class="load-more" data-more hidden><button class="btn" data-morebtn>Load more</button></div>`;
@@ -605,6 +607,7 @@ async function renderTitleDetail(id) {
           <span class="badge">${esc(t.category)}</span>
           ${t.subcat ? `<span class="badge" title="Library group">${esc(t.subcat)}</span>` : ''}
           <span class="badge">${esc(kindLabel(t))}</span>
+          ${t.meta_score != null ? `<span class="badge score" title="Mean user rating on AniList (0–100)">&#9733; ${t.meta_score}</span>` : ''}
           ${p?.finished ? '<span class="badge accent">&#10003; Finished</span>' : ''}
         </div>
         ${
@@ -624,7 +627,7 @@ async function renderTitleDetail(id) {
         }
         <div class="td-actions">
           <a class="btn primary" href="#/read/${t.id}">${p && !p.finished ? '&#9654; Resume' : '&#9654; Read'}</a>
-          <button class="btn" data-fetchmeta title="Look up a description and cover online (Open Library, Wikipedia, &hellip;)">&#x2b07; Fetch metadata</button>
+          <button class="btn" data-fetchmeta title="Look up a description, cover, genres and rating online (AniList, Open Library, Wikipedia, &hellip;)">&#x2b07; Fetch metadata</button>
           ${!p?.finished ? '<button class="btn" data-read>&#10003; Mark as read</button>' : ''}
           ${p?.finished ? '<button class="btn" data-unread>&#9675; Mark as unread</button>' : ''}
           ${p && !p.finished ? '<button class="btn ghost" data-reset>&#x21ba; Reset</button>' : ''}

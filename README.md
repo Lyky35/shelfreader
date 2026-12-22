@@ -35,10 +35,10 @@ No tracking, no telemetry, no DRM dance — your files, your server.
   - In every reader, **Next on the last page carries on into the next
     chapter** (and Prev on the first page falls back into the previous one) —
     and the chapter you just finished is **marked read automatically**.
-- **Metadata** — one click fills a title's description and cover from public
-  APIs (Open Library & Wikipedia for books, Wikipedia / optional ComicVine
-  for comics, AniList / MangaDex for manga); stored locally, so the shelf
-  works offline afterwards.
+- **Metadata** — one click fills a title's description, cover, genres and —
+  for manga — its AniList rating from public APIs (Open Library & Wikipedia
+  for books, Wikipedia / optional ComicVine for comics, AniList / MangaDex
+  for manga); stored locally, so the shelf works offline afterwards.
 - **Title pages** — every card opens a detail page with cover, synopsis,
   chapter list and your progress; reading starts from there. **Click any
   chapter in the list to open the reader right at it.**
@@ -235,11 +235,15 @@ the rest:
   away on the metadata worker (turn off with `AUTO_METADATA=false`).
 - **Per title** — open it (cards link to a detail page) → **⬇ Fetch metadata**.
 - **Whole library** — Library → **⬇ Metadata** fetches every title missing a
-  description, with live progress.
+  description (and every manga missing a rating), with live progress.
 
 Lookups also pick up **genres** (AniList's genre list, MangaDex genre tags,
-Open Library subjects), which the shelf exposes as a genre filter and the
-title detail page shows as tags.
+Open Library subjects), which the shelf exposes as a genre filter — browse
+just the Adventure or Fantasy manga, say — and the title detail page shows
+as tags. Manga matches additionally carry AniList's **mean user rating**
+(0–100), shown as a ★ badge on cards and the title page, with a **Rating**
+sort in the library. Books have no free rating source, so they simply stay
+unrated.
 
 Where the data comes from (no API keys, no accounts — except optional
 ComicVine):

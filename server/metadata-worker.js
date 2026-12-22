@@ -1,8 +1,8 @@
 /**
  * Metadata worker thread.
  *
- * Looks up descriptions, covers and genres on its own thread. Several titles
- * are in flight at once (METADATA_CONCURRENCY, default 4) — but each public
+ * Looks up descriptions, covers, genres and ratings on its own thread. Several
+ * titles are in flight at once (METADATA_CONCURRENCY, default 4) — but each public
  * API has its own minimum gap between calls (see metadata.js), so politeness
  * no longer depends on one slow queue. The main thread feeds it work with
  * { type: 'fetch', id } messages (automatically for freshly scanned titles,
@@ -72,6 +72,7 @@ async function handle(id) {
         `"${title}": matched ${result.matched || '?'} on ${result.meta_source}` +
           `${result.description ? '' : ' (no synopsis found)'}` +
           `${result.genres?.length ? `, genres: ${result.genres.join(', ')}` : ''}` +
+          `${result.rating != null ? `, rating: ${result.rating}` : ''}` +
           `${result.has_cover ? ', cover present' : ''}`
       );
     } else {
