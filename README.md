@@ -26,8 +26,9 @@ No tracking, no telemetry, no DRM dance — your files, your server.
     archives (click zones, keyboard arrows, touch swipe, chapter selector,
     next-page preloading).
   - **PDF** — pdf.js rendering with fit-width / fit-height / 100% modes, a
-    page jump box, and **zoom in/out** (remembered per user, per title).
-    **Up/down keys scroll** the page; **left/right (and Space) turn it**.
+    page jump box, and **zoom in/out** — the zoom level and the fit mode are
+    remembered per user, per title, across chapters. **Up/down keys scroll**
+    the page normally; **left/right (and Space) turn it**.
   - **EPUB** — epub.js with percentage progress and resume-from-location.
   - **TXT** — plain text with scroll-position memory.
   - In every reader, **Next on the last page carries on into the next
@@ -273,8 +274,8 @@ untouched rather than filled with something unrelated.
 
 - Progress rows are keyed by `(user, title)` and store: chapter, page,
   overall percent, a resume hint (EPUB CFI, or the PDF page + scroll position
-  within it), finished flag and timestamp. The PDF **zoom level** is stored
-  per user, per title in the browser.
+  within it), finished flag and timestamp. The PDF **zoom level and page-fit
+  mode** are stored per user, per title in the browser.
 - The reader saves automatically (debounced) as you turn pages, and flushes
   with `sendBeacon` when the tab closes.
 - Percent for multi-chapter titles is computed across all chapters, so the

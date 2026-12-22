@@ -17,8 +17,9 @@ const ZOOM_MAX = 4;
 const ZOOM_STEP = 1.25;
 
 /** PDF reader (pdf.js). Remembers the current page (and position within the
- *  page) per user, and the zoom level per user per title. Up/down keys
- *  scroll inside the page; left/right (and Space) turn the page. */
+ *  page) per user; zoom level and page fit are remembered per user, per
+ *  title — across chapter switches too. Up/down keys scroll inside the
+ *  page; left/right (and Space) turn the page. */
 export async function start(ctx) {
   const { title, chapters, stage, foot, extra, save } = ctx;
   const chapter = ctx.chapter || chapters[0];
@@ -66,24 +67,38 @@ export async function start(ctx) {
 
   ctx.setSub(`${title.category} · PDF`);
 
-  // ---- restore this user's zoom for this title ----
+  // ---- restore this user's view settings for this title ----
+  // Zoom AND page fit follow the user across chapters of the title (the
+  // reader restarts on every chapter switch, so both are re-applied here).
   let userName = '';
   try {
     userName = (await api('/api/me')).user?.username || '';
   } catch {
     // not fatal — fall back to a shared key
   }
-  const zoomKey = `shelfreader.pdfzoom.${userName || 'anon'}.${title.id}`;
+  const viewKey = `shelfreader.pdfview.${userName || 'anon'}.${title.id}`;
   let zoom = 1;
+  let fitMode = 'width';
   try {
-    const saved = parseFloat(localStorage.getItem(zoomKey));
-    if (Number.isFinite(saved)) zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, saved));
+    const saved = JSON.parse(localStorage.getItem(viewKey) || '{}');
+    const z = parseFloat(saved.zoom);
+    if (Number.isFinite(z)) {
+      zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+    } else {
+      // older builds stored the zoom under its own key
+      const old = parseFloat(
+        localStorage.getItem(`shelfreader.pdfzoom.${userName || 'anon'}.${title.id}`)
+      );
+      if (Number.isFinite(old)) zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, old));
+    }
+    if (saved.fit === 'height' || saved.fit === 'page') fitMode = saved.fit;
   } catch {
-    // private mode / storage blocked — zoom just won't persist
+    // private mode / storage blocked — settings just won't persist
   }
-  const rememberZoom = () => {
+  fitEl.value = fitMode;
+  const rememberView = () => {
     try {
-      localStorage.setItem(zoomKey, String(zoom));
+      localStorage.setItem(viewKey, JSON.stringify({ zoom, fit: fitEl.value }));
     } catch {
       // ignore
     }
@@ -91,7 +106,7 @@ export async function start(ctx) {
     zoomInBtn.disabled = zoom >= ZOOM_MAX;
     zoomOutBtn.disabled = zoom <= ZOOM_MIN;
   };
-  rememberZoom();
+  rememberView();
 
   const doc = await pdfjs.getDocument({ url: `/api/chapter/${chapter.id}/file` }).promise;
   const numPages = doc.numPages;
@@ -219,11 +234,14 @@ export async function start(ctx) {
   prevBtn.onclick = prevPage;
   nextBtn.onclick = nextPage;
   pageInput.onchange = () => goto(Number(pageInput.value) || 1);
-  fitEl.onchange = rerender;
+  fitEl.onchange = () => {
+    rememberView(); // the fit mode is remembered too, per title
+    void rerender();
+  };
 
   const setZoom = (z) => {
     zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
-    rememberZoom();
+    rememberView();
     void rerender();
   };
   zoomInBtn.onclick = () => setZoom(zoom * ZOOM_STEP);
@@ -258,13 +276,11 @@ export async function start(ctx) {
         break;
       case 'ArrowDown':
       case 'ArrowUp': {
-        // up/down scroll inside the page — they never turn the page
+        // up/down scroll inside the page — they never turn the page.
+        // Instant, like a normal scrollbar step (no animated glide).
         e.preventDefault();
-        const amount = Math.max(60, Math.round(scrollEl.clientHeight * 0.6));
-        scrollEl.scrollBy({
-          top: e.key === 'ArrowDown' ? amount : -amount,
-          behavior: 'smooth',
-        });
+        const amount = Math.max(60, Math.round(scrollEl.clientHeight * 0.5));
+        scrollEl.scrollBy({ top: e.key === 'ArrowDown' ? amount : -amount });
         break;
       }
       case 'Home':
