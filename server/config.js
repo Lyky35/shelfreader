@@ -35,6 +35,10 @@ export const config = {
   // written to" (an active copy/download): the scan skips them and re-checks
   // them in settle passes once things quiet down. STABLE_WINDOW_MS=0 disables.
   stableWindowMs: Number(process.env.STABLE_WINDOW_MS ?? fileConfig.stableWindowMs ?? 60000),
+  // Optional ComicVine API key (free signup at comicvine.gamespot.com/api).
+  // When set, comic lookups try ComicVine first — the most complete comics
+  // database. Without it, comics fall back to Wikipedia / Open Library.
+  comicvineApiKey: process.env.COMICVINE_API_KEY || fileConfig.comicvineApiKey || '',
   // Automatically look up description+cover for titles that have none,
   // right after they are scanned. AUTO_METADATA=false disables it.
   autoMetadata: String(process.env.AUTO_METADATA ?? fileConfig.autoMetadata ?? 'true') !== 'false',

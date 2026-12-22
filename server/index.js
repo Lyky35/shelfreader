@@ -405,13 +405,16 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
   }
 });
 
-// Bulk fetch: queue every title that still lacks metadata (a big library
+// Bulk fetch: queue every title that still has no description (a big library
 // takes a while, so it runs in the background); the UI polls
 // /api/metadata/status for progress. Already-queued titles are deduplicated.
+// Titles that matched a source before but got no synopsis are retried too —
+// the chain now includes Wikipedia, which knows far more than the
+// book/comic databases alone.
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   const targets = q.all(
     `SELECT id FROM titles
-      WHERE (description IS NULL OR description = '') AND meta_source IS NULL
+      WHERE description IS NULL OR description = ''
       ORDER BY category, title`
   );
   resetMetaJob();

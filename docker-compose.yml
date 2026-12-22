@@ -24,6 +24,7 @@ services:
       # TITLE_DELAY_MS: "1000"             # pause between titles while scanning/fetching metadata
       # STABLE_WINDOW_MS: "60000"          # titles changed within this window are skipped as "still being written", then auto re-checked
       # AUTO_METADATA: "true"              # auto-lookup description+cover for new titles
+      # COMICVINE_API_KEY: ""              # optional — enables ComicVine for comics (free key at comicvine.gamespot.com/api)
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e",

@@ -186,12 +186,24 @@ the rest:
 - **Whole library** — Library → **⬇ Metadata** fetches every title missing a
   description, with live progress.
 
-Where the data comes from (no API keys, no accounts):
+Where the data comes from (no API keys, no accounts — except optional
+ComicVine):
 
-| Content              | Source(s)                                  |
-| -------------------- | ------------------------------------------ |
-| manga / comics       | AniList → MangaDex → Open Library (fallbacks) |
-| books (pdf/epub/txt) | Open Library                               |
+| Content                   | Source(s)                                                |
+| ------------------------- | -------------------------------------------------------- |
+| books (pdf/epub/txt)      | Open Library → **Wikipedia**                             |
+| comics (Comics category)  | ComicVine* → **Wikipedia** → Open Library → MangaDex → AniList |
+| manga                     | AniList → MangaDex → **Wikipedia** → Open Library        |
+
+\* ComicVine is used when `COMICVINE_API_KEY` is set (free signup at
+comicvine.gamespot.com/api) — it's the most complete comics database.
+Without a key, comics still get descriptions from Wikipedia and Open Library.
+
+**Wikipedia** is the universal fallback: every real book, comic series or
+manga has an article with a short description, so titles the dedicated
+databases don't know still get a synopsis. When the first match has no
+description, the chain keeps looking and a later source's synopsis is used
+(if its title really matches) rather than leaving the title empty.
 
 The matcher scores search results by title (exact > starts-with > contains)
 and only accepts a plausible match — a title nothing recognises is left
@@ -229,6 +241,7 @@ Environment variables or a `config.json` in the project root (env wins):
 | `TITLE_DELAY_MS` | `1000`         | pause between titles while the scan / metadata workers run |
 | `STABLE_WINDOW_MS` | `60000`      | titles changed within this window count as "still being written" — skipped, then auto re-checked; `0` disables |
 | `AUTO_METADATA`  | `true`         | look up description + cover automatically for scanned titles |
+| `COMICVINE_API_KEY` | (empty)      | optional — enables ComicVine for comics lookups (free key at comicvine.gamespot.com/api) |
 
 ```json
 { "port": 8080, "libraryDir": "/srv/books" }

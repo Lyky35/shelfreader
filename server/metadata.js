@@ -5,12 +5,20 @@ import { q } from './db.js';
 
 /**
  * Metadata lookup for titles: description + cover, from free public APIs
- * (no keys needed). Once fetched, everything is stored in the SQLite DB and
- * covers in DATA_DIR/covers/, so the shelf works offline afterwards.
+ * (no keys needed, except optional ComicVine). Once fetched, everything is
+ * stored in the SQLite DB and covers in DATA_DIR/covers/, so the shelf works
+ * offline afterwards.
  *
  * Sources, in order:
- *   books (pdf/epub/txt)      -> Open Library
- *   comics/manga (cbz/folder) -> AniList -> MangaDex -> Open Library
+ *   books (pdf/epub/txt, Books)      -> Open Library -> Wikipedia
+ *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
+ *                                       -> Open Library -> MangaDex -> AniList
+ *   manga (everything else)          -> AniList -> MangaDex -> Wikipedia
+ *                                       -> Open Library
+ *
+ * Wikipedia (search + REST summary) is the universal fallback: for any real
+ * subject — book, comic series, character — it has a short description, so
+ * titles the book/comic databases don't know still get a synopsis.
  */
 
 const UA = 'Shelfreader/1.0 (self-hosted; personal use)';
@@ -189,6 +197,69 @@ async function searchOpenLibrary(query) {
     coverUrl: withCover.coverId ? `https://covers.openlibrary.org/b/id/${withCover.coverId}-L.jpg` : null,
     source: 'openlibrary',
     ref: best.key,
+    score: best.score,
+  };
+}
+
+/**
+ * ComicVine (comics). Optional — only used when COMICVINE_API_KEY is set.
+ * Searches volumes; the volume `deck` is a short description and its image
+ * works as a cover.
+ */
+async function searchComicVine(query) {
+  const data = await fetchJson(
+    `https://comicvine.gamespot.com/api/search/?api_key=${encodeURIComponent(config.comicvineApiKey)}` +
+      `&format=json&resources=volume&query=${encodeURIComponent(query)}`
+  );
+  // status_code 1 = OK; errors ("Invalid API Key", rate limits, …) come with
+  // a non-1 code AND HTTP 200, and `error` reads "OK" on success — hence the
+  // status_code check instead of looking at `error`.
+  if (data?.status_code !== 1) throw new Error(String(data?.error || `status ${data?.status_code}`));
+  const results = (Array.isArray(data?.results) ? data.results : []).map((v) => ({
+    matchTitle: v.name || '',
+    otherTitles: [],
+    description: v.deck || null,
+    coverUrl: v.image?.medium_url || v.image?.small_url || v.image?.icon_url || null,
+    source: 'comicvine',
+    ref: `volume-${v.id}`,
+    score: matchScore(query, v.name || ''),
+  }));
+  results.sort((a, b) => b.score - a.score);
+  return results[0]?.score > 0 ? results[0] : null;
+}
+
+/**
+ * Wikipedia — the universal fallback for anything the book/comic databases
+ * don't know. Two steps: MediaWiki search (scored like every other source),
+ * then the REST summary endpoint, whose `extract` is exactly a short
+ * description of the subject. No key needed.
+ */
+async function searchWikipedia(query) {
+  const search = await fetchJson(
+    `https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2` +
+      `&list=search&srsearch=${encodeURIComponent(query)}&srlimit=8`
+  );
+  const hits = (search?.query?.search || []).map((h) => ({
+    matchTitle: h.title,
+    otherTitles: [],
+    score: matchScore(query, h.title),
+  }));
+  hits.sort((a, b) => b.score - a.score);
+  const best = hits[0];
+  if (!best || best.score <= 0) return null;
+
+  const sum = await fetchJson(
+    `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(best.matchTitle)}`
+  );
+  const canonical = sum?.titles?.canonical || best.matchTitle;
+  return {
+    matchTitle: canonical,
+    otherTitles: [],
+    description: stripHtml(sum?.extract) || null,
+    coverUrl: sum?.originalimage?.source || sum?.thumbnail?.source || null,
+    source: 'wikipedia',
+    ref: canonical,
+    score: best.score,
   };
 }
 
@@ -237,22 +308,44 @@ async function downloadCover(titleId, coverUrl) {
 // ---------------------------------------------------------------- public API
 
 /**
+ * Source order for one title. Book formats (and anything in the Books
+ * category) go to Open Library first; the Comics category prefers comic-
+ * specific sources (manga-flavoured CBZs still fall through to MangaDex /
+ * AniList at the end); everything else is treated as manga. Wikipedia is
+ * always in the chain as the universal fallback.
+ */
+function sourcesFor(t) {
+  if (BOOK_KINDS.has(t.kind) || t.category === 'Books') {
+    return [searchOpenLibrary, searchWikipedia];
+  }
+  if (t.category === 'Comics') {
+    const comicFirst = [];
+    if (config.comicvineApiKey) comicFirst.push(searchComicVine);
+    return [...comicFirst, searchWikipedia, searchOpenLibrary, searchMangaDex, searchAnilist];
+  }
+  return [searchAnilist, searchMangaDex, searchWikipedia, searchOpenLibrary];
+}
+
+/**
  * Fetch description + cover for one title. Updates the DB and returns
  * { description, has_cover, meta_source } — or null when no source had a
  * plausible match. Existing covers are never overwritten; a fetched cover
  * only fills in titles that have none.
+ *
+ * The first plausible match wins, but when it has no description the chain
+ * continues looking for one: a short synopsis from a later source beats
+ * nothing (it is only accepted when its title really matches — exact or
+ * starts-with, never a fuzzy "contains" hit).
  */
 export async function fetchMetadata(titleId) {
   const t = q.get('SELECT * FROM titles WHERE id = ?', Number(titleId));
   if (!t) throw new Error('Title not found.');
 
   const queries = [t.title, spacedTitle(t.title)].filter(Boolean);
-  const sources = BOOK_KINDS.has(t.kind)
-    ? [searchOpenLibrary]
-    : [searchAnilist, searchMangaDex, searchOpenLibrary];
 
-  let found = null;
-  for (const search of sources) {
+  const candidates = [];
+  for (const search of sourcesFor(t)) {
+    let found = null;
     for (const query of queries) {
       try {
         found = await search(query);
@@ -262,29 +355,40 @@ export async function fetchMetadata(titleId) {
       }
       if (found) break;
     }
-    if (found) break;
+    if (found) candidates.push(found);
+    if (candidates[0]?.description) break; // have a synopsis — stop here
   }
-  if (!found) return null;
+  if (!candidates.length) return null;
+
+  let { description, coverUrl, source } = candidates[0];
+  if (!description) {
+    const filler = candidates.find((c) => c.description && c.score >= 2);
+    if (filler) {
+      description = filler.description;
+      coverUrl = coverUrl || filler.coverUrl;
+      source = `${candidates[0].source}+${filler.source}`;
+    }
+  }
 
   q.run(
     'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=? WHERE id=?',
-    found.description,
-    found.source,
-    found.ref,
+    description,
+    source,
+    candidates[0].ref,
     Date.now(),
     t.id
   );
 
   let coverSpec = t.cover;
-  if (!coverSpec && found.coverUrl) {
-    coverSpec = await downloadCover(t.id, found.coverUrl);
+  if (!coverSpec && coverUrl) {
+    coverSpec = await downloadCover(t.id, coverUrl);
     if (coverSpec) q.run('UPDATE titles SET cover=? WHERE id=?', coverSpec, t.id);
   }
 
   return {
-    description: found.description,
+    description,
     has_cover: !!coverSpec,
-    meta_source: found.source,
-    matched: found.matchTitle,
+    meta_source: source,
+    matched: candidates[0].matchTitle,
   };
 }
