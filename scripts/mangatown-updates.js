@@ -195,8 +195,10 @@ function editDistance(a, b, max) {
  * Localization spellings drift from romaji by a letter or two — the library
  * says "Me & Roboco" while the site files it under "Boku to Roboko". When no
  * strict match exists, accept a distinctive word (5+ letters, not a stopword)
- * that is one edit away from a word in the candidate title. Scored below any
- * containment match and flagged for review in the report.
+ * that is exactly one edit away from a word in the candidate title. Scored
+ * below any containment match and flagged for review in the report.
+ * Distance 0 (a shared word like "bride" or "world") must NOT match: common
+ * words appear across unrelated series and produced wrong-series matches.
  */
 const FUZZY_SCORE = 0.5;
 function fuzzyWordMatch(query, candidate) {
@@ -205,7 +207,7 @@ function fuzzyWordMatch(query, candidate) {
   const cw = normalizeTitle(candidate).split(' ');
   for (const q of qw) {
     for (const c of cw) {
-      if (c.length >= 5 && !STOPWORDS.has(c) && editDistance(q, c, 1) <= 1) return FUZZY_SCORE;
+      if (c.length >= 5 && !STOPWORDS.has(c) && editDistance(q, c, 1) === 1) return FUZZY_SCORE;
     }
   }
   return 0;
@@ -490,11 +492,8 @@ async function cmdCheck() {
 
 function report(row, entry, cached) {
   const verify = entry.matchVia === 'token' || entry.matchScore < 1;
-  const tag = cached
-    ? ' (cached)'
-    : verify
-      ? ` [${entry.matchVia} match — verify]`
-      : '';
+  const tag =
+    (verify ? ` [${entry.matchVia} match — verify]` : '') + (cached ? ' (cached)' : '');
   if (entry.status === 'licensed') {
     console.log(`⚠ ${row.title}: licensed — removed from MangaTown${tag}`);
     return;
@@ -603,7 +602,17 @@ async function cmdDownload() {
   }
   let entries;
   if (allNew) {
-    entries = Object.entries(state).filter(([, e]) => e.status === 'ok' && e.newChapters?.length);
+    // Token matches are substring hits on a single word ("things" matched an
+    // unrelated title) — too weak to bulk-download. They stay in the report
+    // as a review queue; download them explicitly by title if the mapping
+    // checks out.
+    entries = Object.entries(state).filter(
+      ([, e]) => e.status === 'ok' && e.newChapters?.length && e.matchVia !== 'token'
+    );
+    const held = Object.values(state).filter(
+      (e) => e.status === 'ok' && e.newChapters?.length && e.matchVia === 'token'
+    ).length;
+    if (held) console.log(`(held for review: ${held} token-matched title(s))`);
   } else {
     // exact DB title; check it first if unknown
     const row = db.prepare(`SELECT id, title, path FROM titles WHERE title = ?`).get(titlesArg);
