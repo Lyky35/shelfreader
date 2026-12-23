@@ -579,8 +579,8 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const key = a.slice(2);
       if (bools.has(key)) {
-        if (key === 'all-new') args.allNew = true;
-        else args.force = true;
+        // kebab-case -> camelCase: all-new -> allNew, redo-incomplete -> redoIncomplete
+        args[key.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = true;
       } else args[key] = argv[++i];
     } else args._.push(a);
   }
