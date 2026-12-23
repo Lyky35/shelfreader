@@ -93,6 +93,15 @@ function getProgress(userId, titleId) {
   );
 }
 
+/** Personal shelf marks for one title: { later, favorite }. */
+function getMarks(userId, titleId) {
+  const marks = { later: false, favorite: false };
+  for (const r of q.all('SELECT kind FROM marks WHERE user_id = ? AND title_id = ?', userId, titleId)) {
+    if (r.kind in marks) marks[r.kind] = true;
+  }
+  return marks;
+}
+
 /** chapters_read is stored as a JSON array of chapter ids. */
 function parseChaptersRead(json) {
   try {
@@ -199,7 +208,7 @@ app.get('/api/me', requireAuth, (req, res) => {
 // ---------- library ----------
 
 app.get('/api/library', requireAuth, (req, res) => {
-  const { category, q: search, status, genre } = req.query;
+  const { category, q: search, status, genre, mark } = req.query;
 
   // Filters shared by the count and the page query.
   let where = '';
@@ -224,6 +233,11 @@ app.get('/api/library', requireAuth, (req, res) => {
   if (status === 'finished') where += ' AND p.finished = 1';
   else if (status === 'reading') where += ' AND p.finished = 0 AND p.percent > 0';
   else if (status === 'unread') where += ' AND (p.title_id IS NULL OR p.percent = 0)';
+  if (mark === 'later' || mark === 'favorite') {
+    where +=
+      ' AND EXISTS (SELECT 1 FROM marks m WHERE m.title_id = t.id AND m.user_id = ? AND m.kind = ?)';
+    params.push(req.user.id, mark);
+  }
 
   const from = `
       FROM titles t
@@ -284,6 +298,23 @@ app.get('/api/library', requireAuth, (req, res) => {
         : null,
     }));
 
+  // per-title marks (read later / favorite) for this user, one query
+  const marksByTitle = new Map();
+  if (rows.length) {
+    const ids = rows.map((r) => r.id);
+    for (const m of q.all(
+      `SELECT title_id, kind FROM marks WHERE user_id = ? AND title_id IN (${ids
+        .map(() => '?')
+        .join(',')})`,
+      req.user.id,
+      ...ids
+    )) {
+      if (!marksByTitle.has(m.title_id)) marksByTitle.set(m.title_id, { later: false, favorite: false });
+      if (m.kind in marksByTitle.get(m.title_id)) marksByTitle.get(m.title_id)[m.kind] = true;
+    }
+  }
+  for (const r of rows) r.marks = marksByTitle.get(r.id) || { later: false, favorite: false };
+
   res.json({ titles: rows, total, page, pages: Math.ceil(total / limit), limit });
 });
 
@@ -319,7 +350,40 @@ app.get('/api/title/:id', requireAuth, (req, res) => {
   const chapters = q
     .all('SELECT id, idx, title, kind, page_count FROM chapters WHERE title_id = ? ORDER BY idx', title.id)
     .map((c) => ({ id: c.id, idx: c.idx, title: c.title, kind: c.kind, page_count: c.page_count, read: readIds.has(c.id) }));
-  res.json({ title: titleWithProgress(title, req.user.id), chapters });
+  const withProgress = titleWithProgress(title, req.user.id);
+  withProgress.marks = getMarks(req.user.id, title.id);
+  res.json({ title: withProgress, chapters });
+});
+
+// Personal shelf marks: "read later" and "favorite", per user per title.
+// Defaults to toggling; an explicit on/off lets callers set state directly.
+const MARK_KINDS = new Set(['later', 'favorite']);
+app.post('/api/title/:id/mark', requireAuth, (req, res) => {
+  const title = getTitle(req.params.id);
+  if (!title) return res.status(404).json({ error: 'Not found.' });
+  const kind = req.body?.kind;
+  if (!MARK_KINDS.has(kind)) {
+    return res.status(400).json({ error: "kind must be 'later' or 'favorite'." });
+  }
+  const existing = !!q.get(
+    'SELECT 1 AS x FROM marks WHERE user_id = ? AND title_id = ? AND kind = ?',
+    req.user.id,
+    title.id,
+    kind
+  );
+  const on = req.body?.on === undefined ? !existing : !!req.body.on;
+  if (on && !existing) {
+    q.run(
+      'INSERT INTO marks (user_id, title_id, kind, created_at) VALUES (?, ?, ?, ?)',
+      req.user.id,
+      title.id,
+      kind,
+      Date.now()
+    );
+  } else if (!on && existing) {
+    q.run('DELETE FROM marks WHERE user_id = ? AND title_id = ? AND kind = ?', req.user.id, title.id, kind);
+  }
+  res.json({ ok: true, kind, on, marks: getMarks(req.user.id, title.id) });
 });
 
 // Both PUT and POST are accepted; POST lets the reader flush progress with

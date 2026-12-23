@@ -77,7 +77,17 @@ db.exec(`
     PRIMARY KEY (user_id, title_id)
   );
 
+  -- personal shelf marks: "read later" and "favorite", per user per title
+  CREATE TABLE IF NOT EXISTS marks (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title_id   INTEGER NOT NULL REFERENCES titles(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,                  -- 'later' | 'favorite'
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, title_id, kind)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_progress_user ON progress(user_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_marks_user ON marks(user_id, kind);
   CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
 `);
 

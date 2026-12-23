@@ -6,7 +6,7 @@ const topbar = document.getElementById('topbar');
 let me = null;
 let activeReader = null;
 let categories = null; // cached category names
-const libState = { cat: 'all', status: 'all', sort: 'default', q: '', genre: '' };
+const libState = { cat: 'all', status: 'all', sort: 'default', q: '', genre: '', mark: '' };
 let refreshGrid = null; // set while the library page is on screen
 
 // ---------------------------------------------------------------- router
@@ -272,6 +272,8 @@ function cardHTML(t) {
           <span class="badge">${esc(t.category)}</span>
           <span class="badge">${esc(kindLabel(t))}</span>
           ${t.meta_score != null ? `<span class="badge score" title="Mean user rating, 0–100 (AniList)">&#9733; ${t.meta_score}</span>` : ''}
+          ${t.marks?.favorite ? '<span class="badge score" title="Favorite">&#9733;</span>' : ''}
+          ${t.marks?.later ? '<span class="badge" title="Read later">&#x1F516;</span>' : ''}
         </div>
         ${progressHTML}
       </div>
@@ -349,6 +351,8 @@ async function renderLibrary(params) {
         <option value="finished">Finished</option>
       </select>
       <select data-genre title="Filter by genre (from metadata)"><option value="">All genres</option></select>
+      <button class="btn ghost" data-markfav title="Show favorites only">&#9733; Favorites</button>
+      <button class="btn ghost" data-marklater title="Show the read-later list only">&#x1F516; Read later</button>
       <select data-sort title="Sort by">
         <option value="default">Title</option>
         <option value="recent">Recently read</option>
@@ -372,6 +376,25 @@ async function renderLibrary(params) {
   const moreEl = view.querySelector('[data-more]');
   const moreBtn = view.querySelector('[data-morebtn]');
   const fetchAllBtn = view.querySelector('[data-fetchall]');
+  const markFavBtn = view.querySelector('[data-markfav]');
+  const markLaterBtn = view.querySelector('[data-marklater]');
+
+  // shelf filters for the personal marks; clicking the active one clears it
+  const syncMarkBtns = () => {
+    markFavBtn.classList.toggle('active', libState.mark === 'favorite');
+    markLaterBtn.classList.toggle('active', libState.mark === 'later');
+  };
+  markFavBtn.onclick = () => {
+    libState.mark = libState.mark === 'favorite' ? '' : 'favorite';
+    syncMarkBtns();
+    loadGrid();
+  };
+  markLaterBtn.onclick = () => {
+    libState.mark = libState.mark === 'later' ? '' : 'later';
+    syncMarkBtns();
+    loadGrid();
+  };
+  syncMarkBtns();
 
   statusEl.value = libState.status;
   sortEl.value = libState.sort;
@@ -399,6 +422,7 @@ async function renderLibrary(params) {
     if (libState.sort !== 'default') qs.set('sort', libState.sort);
     if (libState.q) qs.set('q', libState.q);
     if (libState.genre) qs.set('genre', libState.genre);
+    if (libState.mark) qs.set('mark', libState.mark);
     return qs;
   };
 
@@ -628,6 +652,14 @@ async function renderTitleDetail(id) {
         <div class="td-actions">
           <a class="btn primary" href="#/read/${t.id}">${p && !p.finished ? '&#9654; Resume' : '&#9654; Read'}</a>
           <button class="btn" data-fetchmeta title="Look up a description, cover, genres and rating online (AniList, Open Library, Wikipedia, &hellip;)">&#x2b07; Fetch metadata</button>
+          <button class="btn${t.marks?.favorite ? ' primary' : ''}" data-markfav
+            title="${t.marks?.favorite ? 'Remove from favorites' : 'Add to favorites'}">${
+            t.marks?.favorite ? '&#9733; Favorited' : '&#9734; Favorite'
+          }</button>
+          <button class="btn${t.marks?.later ? ' primary' : ''}" data-marklater
+            title="${t.marks?.later ? 'Remove from read-later list' : 'Add to read-later list'}">${
+            t.marks?.later ? '&#x1F516; In read-later' : '&#x1F516; Read later'
+          }</button>
           ${!p?.finished ? '<button class="btn" data-read>&#10003; Mark as read</button>' : ''}
           ${p?.finished ? '<button class="btn" data-unread>&#9675; Mark as unread</button>' : ''}
           ${p && !p.finished ? '<button class="btn ghost" data-reset>&#x21ba; Reset</button>' : ''}
@@ -679,6 +711,19 @@ async function renderTitleDetail(id) {
       fetchBtn.innerHTML = '&#x2b07; Fetch metadata';
     }
   };
+
+  // personal marks: toggle via the API, then re-render with the new state
+  const setMark = async (kind) => {
+    try {
+      const res = await api(`/api/title/${t.id}/mark`, { method: 'POST', body: { kind } });
+      t.marks = res.marks;
+      await renderTitleDetail(t.id);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  view.querySelector('[data-markfav]').onclick = () => setMark('favorite');
+  view.querySelector('[data-marklater]').onclick = () => setMark('later');
 
   const readBtn = view.querySelector('[data-read]');
   if (readBtn) {

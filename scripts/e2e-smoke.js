@@ -305,6 +305,46 @@ async function main() {
     );
     console.log('  ✓ detail page chapter toggle works');
 
+    // ---- personal marks: favorite + read later (UI toggles, filters, unmark) ----
+    await cdp.waitFor(`document.querySelector('[data-markfav]') !== null`, { desc: 'mark buttons' });
+    await cdp.eval(`document.querySelector('[data-markfav]').click()`);
+    await cdp.waitFor(
+      `document.querySelector('[data-markfav]').textContent.includes('Favorited')`,
+      { desc: 'favorite toggles in UI' }
+    );
+    await cdp.eval(`document.querySelector('[data-marklater]').click()`);
+    await cdp.waitFor(
+      `document.querySelector('[data-marklater]').textContent.includes('In read-later')`,
+      { desc: 'read-later toggles in UI' }
+    );
+    console.log('  ✓ detail page: favorite and read-later buttons toggle');
+
+    await cdp.eval(`(async () => {
+      const j = async (url) => (await fetch(url)).json();
+      const post = (url, body) => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+      let d = await j('/api/title/${comicId}');
+      if (!d.title.marks.favorite || !d.title.marks.later) throw new Error('marks not persisted');
+      let lib = await j('/api/library?mark=favorite&limit=200');
+      if (!lib.titles.some((x) => x.id === ${comicId})) throw new Error('favorite filter missed the title');
+      lib = await j('/api/library?mark=later&limit=200');
+      if (!lib.titles.some((x) => x.id === ${comicId})) throw new Error('read-later filter missed the title');
+      await post('/api/title/${comicId}/mark', { kind: 'favorite', on: false });
+      await post('/api/title/${comicId}/mark', { kind: 'later', on: false });
+      d = await j('/api/title/${comicId}');
+      if (d.title.marks.favorite || d.title.marks.later) throw new Error('unmark failed');
+      const bad = await fetch('/api/title/${comicId}/mark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'nope' }),
+      });
+      if (bad.status !== 400) throw new Error('invalid mark kind accepted');
+    })()`);
+    console.log('  ✓ marks: filters see them, unmark clears, invalid kind rejected');
+
     // ---- clicking a chapter in the list opens the reader at that chapter ----
     await cdp.waitFor(`document.querySelectorAll('.td-chapters .ch-link').length > 1`, {
       desc: 'chapter list with links',
