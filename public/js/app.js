@@ -380,9 +380,11 @@ async function renderLibrary(params) {
         <option value="reading">In progress</option>
         <option value="finished">Finished</option>
       </select>
-      <select data-genre title="Filter by genre (from metadata)"><option value="">All genres</option></select>
-      <button class="btn ghost" data-markfav title="Show favorites only">&#9733; Favorites</button>
-      <button class="btn ghost" data-marklater title="Show the read-later list only">&#x1F516; Read later</button>
+      <select data-genre title="Filter by genre, favorites, or the read-later list">
+        <option value="">All genres</option>
+        <option value="mark:favorite" title="Show favorites only">&#9733; Favorites</option>
+        <option value="mark:later" title="Show the read-later list only">&#x1F516; Read later</option>
+      </select>
       <select data-sort title="Sort by">
         <option value="default">Title</option>
         <option value="recent">Recently read</option>
@@ -406,25 +408,6 @@ async function renderLibrary(params) {
   const moreEl = view.querySelector('[data-more]');
   const moreBtn = view.querySelector('[data-morebtn]');
   const fetchAllBtn = view.querySelector('[data-fetchall]');
-  const markFavBtn = view.querySelector('[data-markfav]');
-  const markLaterBtn = view.querySelector('[data-marklater]');
-
-  // shelf filters for the personal marks; clicking the active one clears it
-  const syncMarkBtns = () => {
-    markFavBtn.classList.toggle('active', libState.mark === 'favorite');
-    markLaterBtn.classList.toggle('active', libState.mark === 'later');
-  };
-  markFavBtn.onclick = () => {
-    libState.mark = libState.mark === 'favorite' ? '' : 'favorite';
-    syncMarkBtns();
-    loadGrid();
-  };
-  markLaterBtn.onclick = () => {
-    libState.mark = libState.mark === 'later' ? '' : 'later';
-    syncMarkBtns();
-    loadGrid();
-  };
-  syncMarkBtns();
 
   statusEl.value = libState.status;
   sortEl.value = libState.sort;
@@ -522,24 +505,39 @@ async function renderLibrary(params) {
     }
   };
 
-  // ---- genre filter: populated from the metadata the shelf already has ----
+  // ---- genre filter: populated from the metadata the shelf already has.
+  // The personal shelf marks (Favorites / Read later) live in this dropdown
+  // too, as options with a "mark:" value prefix. ----
+  const MARK_OPTIONS = [
+    ['mark:favorite', '\u2605 Favorites'],
+    ['mark:later', '\u{1F516} Read later'],
+  ];
   async function loadGenres() {
     const qs = new URLSearchParams();
     if (libState.cat !== 'all') qs.set('category', libState.cat);
     try {
       const res = await api(`/api/genres?${qs}`);
-      genreEl.innerHTML = '<option value="">All genres</option>';
-      for (const g of res.genres || []) {
+      genreEl.innerHTML = '';
+      const addOpt = (value, text) => {
         const o = document.createElement('option');
-        o.value = g.genre;
-        o.textContent = `${g.genre} (${g.count})`;
+        o.value = value;
+        o.textContent = text;
         genreEl.appendChild(o);
-      }
+      };
+      addOpt('', 'All genres');
+      for (const [value, text] of MARK_OPTIONS) addOpt(value, text);
+      for (const g of res.genres || []) addOpt(g.genre, `${g.genre} (${g.count})`);
     } catch {
-      // leave the placeholder — filtering by genre just stays unavailable
+      // keep the initial options (All genres + the two mark filters) — genre
+      // filtering just stays unavailable until the API answers
     }
-    genreEl.value = libState.genre;
-    if (genreEl.value !== libState.genre) libState.genre = ''; // stale selection
+    const desired = libState.mark ? `mark:${libState.mark}` : libState.genre;
+    genreEl.value = desired;
+    if (genreEl.value !== desired) {
+      // stale selection (e.g. a genre dropped out of the metadata) — clear it
+      if (desired.startsWith('mark:')) libState.mark = '';
+      else libState.genre = '';
+    }
   }
 
   const renderTabs = () => {
@@ -567,7 +565,14 @@ async function renderLibrary(params) {
     loadGrid();
   };
   genreEl.onchange = () => {
-    libState.genre = genreEl.value;
+    const v = genreEl.value;
+    if (v.startsWith('mark:')) {
+      libState.mark = v.slice('mark:'.length);
+      libState.genre = ''; // the dropdown picks one filter at a time
+    } else {
+      libState.genre = v;
+      libState.mark = '';
+    }
     loadGrid();
   };
   sortEl.onchange = () => {

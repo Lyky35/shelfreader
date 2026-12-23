@@ -523,7 +523,18 @@ async function main() {
     // same hash fires no hashchange — bounce through the library so the
     // dashboard re-renders with the marks in place
     await cdp.eval(`location.hash = '#/library'`);
-    await cdp.waitFor(`document.querySelector('[data-markfav]') !== null`, { desc: 'library view' });
+    await cdp.waitFor(`document.querySelector('[data-genre]') !== null`, { desc: 'library view' });
+    // Favorites / Read later live inside the genres dropdown now
+    await cdp.waitFor(
+      `(() => { const vs = [...document.querySelector('[data-genre]').options].map((o) => o.value); return vs.includes('mark:favorite') && vs.includes('mark:later'); })()`,
+      { desc: 'mark options inside the genres dropdown' }
+    );
+    await cdp.eval(`(() => { const g = document.querySelector('[data-genre]'); g.value = 'mark:favorite'; g.dispatchEvent(new Event('change')); })()`);
+    await cdp.waitFor(
+      `document.querySelectorAll('.card-grid a.card').length === 1 && !!document.querySelector('.card-grid a.card[href="#/title/${comicId}"]')`,
+      { desc: 'favorites-only filter via the genres dropdown' }
+    );
+    console.log('  ✓ library: Favorites filter inside genres dropdown shows only favorites');
     await cdp.eval(`location.hash = '#/'`);
     await cdp.waitFor(
       `[...document.querySelectorAll('.block h2')].some((h) => h.textContent.includes('Favorites'))`,
