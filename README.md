@@ -250,10 +250,14 @@ ComicVine):
 
 | Content                   | Source(s)                                                |
 | ------------------------- | -------------------------------------------------------- |
-| books (pdf/epub/txt)      | Open Library → **Wikipedia**                             |
+| books (Books category)    | Open Library → **Wikipedia**                             |
+| manga (Manga category — image folders, CBZ, **and PDF/EPUB manhwa dumps**) | AniList → MangaDex → **Wikipedia** → Open Library |
 | comics (Comics category)  | ComicVine* → **Wikipedia** → Open Library → MangaDex → AniList |
 | magazines (Mags category) | **Wikipedia** → Open Library                            |
-| manga                     | AniList → MangaDex → **Wikipedia** → Open Library        |
+
+The **category** decides the sources, not the file format — so a manhwa PDF
+in your Manga folder is looked up on AniList/MangaDex like any other manga,
+not sent to Open Library (which only knows books).
 
 \* ComicVine is used when `COMICVINE_API_KEY` is set (free signup at
 comicvine.gamespot.com/api) — it's the most complete comics database.
@@ -265,9 +269,9 @@ databases don't know still get a synopsis. When the first match has no
 description, the chain keeps looking and a later source's synopsis is used
 (if its title really matches) rather than leaving the title empty.
 
-The matcher scores search results by title (exact > starts-with > contains)
-and only accepts a plausible match — a title nothing recognises is left
-untouched rather than filled with something unrelated.
+The matcher scores search results by title (exact > starts-with > contains),
+treats `&` as "and", and only accepts a plausible match — a title nothing
+recognises is left untouched rather than filled with something unrelated.
 
 - Descriptions and the matched source id are stored in the SQLite DB;
   downloaded covers go to `data/covers/` (the library mount stays read-only).

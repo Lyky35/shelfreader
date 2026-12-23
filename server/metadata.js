@@ -10,12 +10,13 @@ import { q } from './db.js';
  * stored in the SQLite DB and covers in DATA_DIR/covers/, so the shelf works
  * offline afterwards.
  *
- * Sources, in order:
- *   books (pdf/epub/txt, Books)      -> Open Library -> Wikipedia
+ * Sources, in order (the category decides, not the file format — a manhwa
+ * PDF in Manga still goes to the manga databases):
+ *   books (Books category, or book formats elsewhere) -> Open Library -> Wikipedia
  *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
  *                                       -> Open Library -> MangaDex -> AniList
  *   magazines (Mags category)        -> Wikipedia -> Open Library
- *   manga (everything else)          -> AniList -> MangaDex -> Wikipedia
+ *   manga (Manga category, and anything else) -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
  *
  * Wikipedia (search + REST summary) is the universal fallback: for any real
@@ -34,6 +35,8 @@ const BOOK_KINDS = new Set(['pdf', 'epub', 'txt']);
 function normalizeTitle(s) {
   return String(s || '')
     .toLowerCase()
+    // "&" reads as "and" in titles: "A Man & His Cat" is "A Man and His Cat"
+    .replace(/&/g, ' and ')
     .replace(/[^a-z0-9 ]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -50,6 +53,10 @@ function matchScore(query, candidate) {
   if (a === b) return 3;
   if (b.startsWith(a)) return 2;
   if (b.includes(a)) return 1;
+  // The query carries words the database drops — "Black and White — Tough Love
+  // at the Office" is filed as just "Tough Love at the Office". A candidate that
+  // is the core of the query is the same work, at the weakest tier.
+  if (a.includes(b) && b.length >= 4) return 1;
   return 0;
 }
 
@@ -74,12 +81,20 @@ const spacedTitle = (t) => t.replace(/[-_.]+/g, ' ').replace(/\s+/g, ' ').trim()
  * Title with the noise a scanlation/dump leaves behind removed — parenthetical
  * tails, volume/chapter markers — which is what the databases actually index:
  * "Kaiju No. 8 - B-Side v01 (2025) (Digital) (1r0n)" -> "Kaiju No 8 B-Side".
+ * Trailing repackaging descriptors ("Parasyte — Full Color Collection",
+ * "Love Hina Omnibus") are dropped too, since the databases file those under
+ * the base title. Content words like "Anthology" are left alone on purpose —
+ * an anthology is a different work from the series it collects.
  */
 function cleanTitle(t) {
   return String(t || '')
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
     .replace(/\b(?:v\d+|vol\.?\s*\d+|ch(?:apter)?\.?\s*\d+|ep\.?\s*\d+|#\d+)\b.*$/i, '')
     .replace(/[-_.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/\b(?:(?:the|a|an)\s+)?(?:(?:complete|deluxe|new|full[ -]?color|brilliant|collector(?:'s|s)?)\s+)+(?:edition|collection|version)\b.*$/i, '')
+    .replace(/\bomnibus\b.*$/i, '')
+    .replace(/\b(?:(?:official|anime)\s+)*fan[ -]?book\b.*$/i, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -385,24 +400,29 @@ async function downloadCover(titleId, coverUrl) {
 // ---------------------------------------------------------------- public API
 
 /**
- * Source order for one title. Book formats (and anything in the Books
- * category) go to Open Library first; the Comics category prefers comic-
- * specific sources (manga-flavoured CBZs still fall through to MangaDex /
- * AniList at the end); magazines live on Wikipedia and Open Library, not on
- * the manga/comic databases; everything else is treated as manga. Wikipedia
- * is always in the chain as the universal fallback.
+ * Source order for one title. The category wins over the file format: a
+ * manhwa PDF in the Manga folder is still manga, so it goes to the manga
+ * databases, not to Open Library. Only the Books category and book-format
+ * titles in an unclassified folder are treated as books. The Comics category
+ * prefers comic-specific sources (manga-flavoured CBZs still fall through to
+ * MangaDex / AniList at the end); magazines live on Wikipedia and Open
+ * Library. Wikipedia is always in the chain as the universal fallback.
  */
 function sourcesFor(t) {
   if (t.category === 'Mags') {
     return [searchWikipedia, searchOpenLibrary];
   }
-  if (BOOK_KINDS.has(t.kind) || t.category === 'Books') {
-    return [searchOpenLibrary, searchWikipedia];
+  if (t.category === 'Manga') {
+    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump.
+    return [searchAnilist, searchMangaDex, searchWikipedia, searchOpenLibrary];
   }
   if (t.category === 'Comics') {
     const comicFirst = [];
     if (config.comicvineApiKey) comicFirst.push(searchComicVine);
     return [...comicFirst, searchWikipedia, searchOpenLibrary, searchMangaDex, searchAnilist];
+  }
+  if (t.category === 'Books' || BOOK_KINDS.has(t.kind)) {
+    return [searchOpenLibrary, searchWikipedia];
   }
   return [searchAnilist, searchMangaDex, searchWikipedia, searchOpenLibrary];
 }
