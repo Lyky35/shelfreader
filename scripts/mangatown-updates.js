@@ -38,6 +38,7 @@
  *   --gap <ms>         min gap between site requests (default 2000)
  *   --img-gap <ms>     min gap between chapter-image fetches (default 400)
  *   --max <n>          download: at most n new chapters per title
+ *   --stage            download: create missing series folders (staging mirror)
  *
  * Reads the database only — safe to run while Shelfreader is up. Downloaded
  * chapters appear in Shelfreader after the next library scan.
@@ -69,6 +70,7 @@ const force = has('force');
 const siteGap = Number(opt('gap', '2000')) || 2000;
 const imgGap = Number(opt('img-gap', '400')) || 400;
 const maxChapters = Number(opt('max', '0')) || 0;
+const stage = has('stage');
 
 const BASE = 'https://www.mangatown.com';
 const UA =
@@ -285,18 +287,22 @@ function userLatestChapter(titleId) {
   }
   return max || null;
 }
-/** Naming prefix for new CBZs: mirrors the highest-numbered existing chapter file. */
-function chapterFilePrefix(titleId, title) {
+/**
+ * Naming pattern for new CBZs, mirrored from the highest-numbered existing
+ * chapter file: "Berserk 362 (2024) (Digital) (1r0n).cbz" yields prefix
+ * "Berserk" and suffix " (2024) (Digital) (1r0n)" so new chapters look like
+ * the rest of the library (and dedupe against files already on disk).
+ */
+function chapterNaming(titleId, title) {
   const rows = db
     .prepare(`SELECT path FROM chapters WHERE title_id = ? ORDER BY idx DESC`)
     .all(titleId);
   for (const r of rows) {
     const base = path.basename(r.path).replace(/\.[^.]+$/, '');
-    const bare = base.replace(/(?:\s*\([^)]*\))+\s*$/, '').trim();
-    const m = /^(.*?)\s*\d+(?:\.\d+)?\s*$/.exec(bare);
-    if (m && m[1].trim()) return m[1].trim();
+    const m = /^(.*?)\s*(\d+(?:\.\d+)?)(\s*(?:\([^)]*\))+\s*)$/.exec(base);
+    if (m && m[1].trim()) return { prefix: m[1].trim(), suffix: m[3].trim() };
   }
-  return cleanTitle(title);
+  return { prefix: cleanTitle(title), suffix: '' };
 }
 
 // ---------- state ----------
@@ -411,10 +417,11 @@ function selectTitles() {
 async function cmdCheck() {
   const rows = selectTitles();
   let done = 0;
+  let fresh = 0; // titles actually (re)checked this run — what --limit budgets
   const stats = { ok: 0, updates: 0, licensed: 0, notfound: 0, error: 0, skipped: 0 };
   const NOTFOUND_RETRY_MS = 30 * 24 * 60 * 60 * 1000; // series get added; re-check monthly
   for (const row of rows) {
-    if (limit && done >= limit) break;
+    if (limit && fresh >= limit) break;
     const prev = state[row.title];
     const notfoundStale =
       prev?.status === 'notfound' &&
@@ -427,6 +434,7 @@ async function cmdCheck() {
       done++;
       continue;
     }
+    fresh++;
     let mapped;
     try {
       mapped = await mapTitle(row);
@@ -474,7 +482,7 @@ async function cmdCheck() {
   }
   db.close();
   console.log(
-    `\n=== ${done} checked: ${stats.updates} with updates, ${stats.ok - stats.updates} up to date, ` +
+    `\n=== ${done} processed (${fresh} newly checked): ${stats.updates} with updates, ${stats.ok - stats.updates} up to date, ` +
       `${stats.licensed} licensed/removed, ${stats.notfound} not found, ${stats.error} errors, ${stats.skipped} cached`
   );
   if (stats.updates) console.log('Download with: node scripts/mangatown-updates.js download "<title>"');
@@ -510,7 +518,7 @@ function report(row, entry, cached) {
 }
 
 // ---------- download ----------
-async function downloadChapter(slug, chapterNum, destDir, prefix) {
+async function downloadChapter(slug, chapterNum, destDir, prefix, suffix) {
   const pageUrl = `${BASE}/manga/${slug}/c${chapterNum}/`;
   const res = await get(pageUrl, { referer: `${BASE}/manga/${slug}/` });
   if (!res.ok) throw new Error(`chapter page HTTP ${res.status}`);
@@ -537,11 +545,28 @@ async function downloadChapter(slug, chapterNum, destDir, prefix) {
   try {
     for (let p = start; p < start + total; p++) {
       const url = src.slice(0, m0.index) + letter + String(p).padStart(pad, '0') + '.' + ext + query;
-      const r = await get(url, {
+      const imgOpts = {
         referer: pageUrl,
         headers: { Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
-      });
-      if (!r.ok) throw new Error(`page ${p}/${total}: HTTP ${r.status}`);
+      };
+      let r = await get(url, imgOpts);
+      if (r.status === 403) {
+        // The CDN occasionally lacks a page the site declares (most often the
+        // very last one — declared counts run off by one). One retry in case
+        // it was a transient block; a 403 on the final page is then accepted
+        // as a site-side gap, a 403 mid-chapter stays a hard error.
+        await new Promise((rr) => setTimeout(rr, 5000));
+        r = await get(url, imgOpts);
+      }
+      if (!r.ok) {
+        if (r.status === 403 && p === start + total - 1 && files.length) {
+          console.log(
+            `  ! declared ${total} pages but page ${p} is missing on the CDN — keeping ${files.length} page(s)`
+          );
+          break;
+        }
+        throw new Error(`page ${p}/${total}: HTTP ${r.status}`);
+      }
       const buf = Buffer.from(await r.arrayBuffer());
       // name pages by zero-padded number so the CBZ entries sort in order
       const f = path.join(dir, `${String(p).padStart(pad, '0')}.${ext}`);
@@ -555,7 +580,7 @@ async function downloadChapter(slug, chapterNum, destDir, prefix) {
     const zip = new AdmZip();
     for (const f of files) zip.addLocalFile(f, '', path.basename(f));
     const num = String(chapterNum).replace(/\./g, '.');
-    const cbzName = `${prefix} ${num}.cbz`;
+    const cbzName = `${prefix} ${num}${suffix ? ' ' + suffix : ''}.cbz`;
     const dest = path.join(destDir, cbzName);
     if (fs.existsSync(dest)) {
       console.log(`  – ${cbzName} already exists, skipping`);
@@ -619,10 +644,14 @@ async function cmdDownload() {
     if (!row) continue;
     const destDir = path.join(libraryDir, row.path);
     if (!fs.existsSync(destDir)) {
-      console.log(`✗ ${title}: library folder missing (${row.path})`);
-      continue;
+      if (!stage) {
+        console.log(`✗ ${title}: library folder missing (${row.path})`);
+        continue;
+      }
+      // staging mode: mirror the library layout instead of requiring folders
+      fs.mkdirSync(destDir, { recursive: true });
     }
-    const prefix = chapterFilePrefix(row.id, row.title);
+    const { prefix, suffix } = chapterNaming(row.id, row.title);
     const todo = entry.newChapters
       .filter((n) => !entry.downloaded.includes(n))
       .slice(0, maxChapters || undefined);
@@ -633,7 +662,7 @@ async function cmdDownload() {
     console.log(`↓ ${title} (${entry.siteTitle}): ${todo.length} chapter(s)`);
     for (const n of todo) {
       try {
-        const r = await downloadChapter(entry.slug, n, destDir, prefix);
+        const r = await downloadChapter(entry.slug, n, destDir, prefix, suffix);
         if (r.ok) {
           entry.downloaded.push(n);
           downloaded++;
