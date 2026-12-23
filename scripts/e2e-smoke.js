@@ -509,6 +509,42 @@ async function main() {
     await cdp.screenshot('08-dashboard-progress.png');
     console.log('  ✓ dashboard shows continue-reading');
 
+    // ---- dashboard lists: favorites + read later sections ----
+    await cdp.eval(`(async () => {
+      const post = (url, body) => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+      await post('/api/title/${comicId}/mark', { kind: 'favorite', on: true });
+      await post('/api/title/${comicId}/mark', { kind: 'later', on: true });
+    })()`);
+    // the hash may already be '#/' from the previous step, and re-assigning the
+    // same hash fires no hashchange — bounce through the library so the
+    // dashboard re-renders with the marks in place
+    await cdp.eval(`location.hash = '#/library'`);
+    await cdp.waitFor(`document.querySelector('[data-markfav]') !== null`, { desc: 'library view' });
+    await cdp.eval(`location.hash = '#/'`);
+    await cdp.waitFor(
+      `[...document.querySelectorAll('.block h2')].some((h) => h.textContent.includes('Favorites'))`,
+      { desc: 'dashboard favorites section' }
+    );
+    await cdp.waitFor(
+      `document.body.textContent.includes('Read later')`,
+      { desc: 'dashboard read-later section' }
+    );
+    await cdp.screenshot('09-dashboard-marks.png');
+    console.log('  ✓ dashboard lists favorites and read-later');
+    await cdp.eval(`(async () => {
+      const post = (url, body) => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      });
+      await post('/api/title/${comicId}/mark', { kind: 'favorite', on: false });
+      await post('/api/title/${comicId}/mark', { kind: 'later', on: false });
+    })()`);
+
     console.log('\nE2E PASSED ✅');
     if (problems.length) {
       console.log(`\n${problems.length} page problem(s) observed:`);

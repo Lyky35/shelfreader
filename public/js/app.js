@@ -291,6 +291,17 @@ async function renderDashboard() {
     view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
     return;
   }
+  // personal lists are a bonus — a failure here must not sink the dashboard
+  let fav = null;
+  let later = null;
+  try {
+    [fav, later] = await Promise.all([
+      api('/api/library?mark=favorite&limit=12'),
+      api('/api/library?mark=later&limit=12'),
+    ]);
+  } catch {
+    fav = later = null;
+  }
 
   const stat = (num, lbl) => `<div class="stat"><div class="num">${num}</div><div class="lbl">${lbl}</div></div>`;
 
@@ -311,6 +322,24 @@ async function renderDashboard() {
     <section class="block">
       <h2>Continue reading <a href="#/library?status=reading">all in progress &rarr;</a></h2>
       <div class="card-grid">${s.continue_reading.map(cardHTML).join('')}</div>
+    </section>`
+        : ''
+    }
+    ${
+      fav?.titles.length
+        ? `
+    <section class="block">
+      <h2>&#9733; Favorites <a href="#/library?mark=favorite">${fav.total} &rarr;</a></h2>
+      <div class="card-grid">${fav.titles.map(cardHTML).join('')}</div>
+    </section>`
+        : ''
+    }
+    ${
+      later?.titles.length
+        ? `
+    <section class="block">
+      <h2>&#x1F516; Read later <a href="#/library?mark=later">${later.total} &rarr;</a></h2>
+      <div class="card-grid">${later.titles.map(cardHTML).join('')}</div>
     </section>`
         : ''
     }
@@ -336,6 +365,7 @@ async function renderLibrary(params) {
   libState.sort = params.get('sort') || 'default';
   libState.q = params.get('q') || '';
   libState.genre = params.get('genre') || '';
+  libState.mark = params.get('mark') || '';
 
   view.innerHTML = `
     <div class="page-head">
