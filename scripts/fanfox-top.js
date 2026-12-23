@@ -20,7 +20,10 @@
  *      across them, e.g. Martial Peak chapters 1-999 in one, 1000+ in the
  *      other — so links are collected by slug and unioned) and downloads
  *      every chapter from chapter 1 up: chapter page -> chapterfun.ashx
- *      (packed JS, eval'd in a vm context) -> image URLs -> CBZ.
+ *      (packed JS, eval'd in a vm context) -> image URLs -> CBZ. The handler
+ *      serves a SLIDING WINDOW (page N -> images N..N+1 on most series; some
+ *      batch ~10/page), so pages are walked until the chapter's own declared
+ *      imagecount is collected or two consecutive pages add nothing new.
  *   4. New series land in <library>/Manga/Fanfox/<Title>/ as
  *      "<Title> <ch>.cbz" plus cover.jpg (the scanner treats a cover.* file
  *      in a series folder as the title cover, not a chapter).
@@ -40,11 +43,15 @@
  *
  *   rank      fetch the leaderboard, report skip/held/new per series (no downloads)
  *   status    print the state file summary (no network)
- *   download  --all-new walks every new series in rank order; explicit slugs
- *             download just those (held series included — you asked for them;
- *             --force overrides the skip list for a specific series);
- *             --limit caps series this run, --chapters caps chapters per series
- *             (both used for smoke tests).
+ *   download  --all-new walks every new series in rank order (and resumes any
+ *             series the state file has unfinished); explicit slugs download
+ *             just those (held series included — you asked for them; --force
+ *             overrides the skip list for a specific series); --limit caps
+ *             series this run, --chapters caps chapters per series (both used
+ *             for smoke tests); --redo-incomplete re-downloads (overwrites)
+ *             existing CBZs that hold fewer images than the site exposes —
+ *             repair for our own incomplete output; WITHOUT it an existing
+ *             file is never touched (no-delete rule).
  *
  * The only deletions in the whole pipeline are the script's own per-chapter
  * image staging dirs under /tmp, removed after a successful CBZ write
@@ -240,6 +247,7 @@ function libraryTitles({ db, libraryDir }) {
     }
   }
   // live folder scan is the freshest source: every directory under Manga
+  const mangaRoot = libraryDir ? path.join(libraryDir, 'Manga') : null;
   const walk = (dir, depth) => {
     let entries;
     try {
@@ -249,6 +257,10 @@ function libraryTitles({ db, libraryDir }) {
     }
     for (const e of entries) {
       if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      // Fanfox/ is this pipeline's OWN output namespace — tracked by the state
+      // file, not counted as "already in library" (otherwise an in-progress
+      // series would match its own partial output and never resume)
+      if (dir === mangaRoot && e.name === 'Fanfox') continue;
       add(e.name);
       if (depth > 0) walk(path.join(dir, e.name), depth - 1);
     }
@@ -326,10 +338,21 @@ function unpackImages(msg) {
   return arr.filter((u) => typeof u === 'string' && /^(\/\/|https?:)/.test(u));
 }
 
-async function fetchChapterImages(chapterUrl, chapterid, mkey) {
+// chapterfun.ashx?cid=&page=N serves a SLIDING WINDOW of the chapter's
+// images: on most series page N returns [imgN, imgN+1] (each page adds
+// exactly one new URL after the first), some series batch ~10/page. So walk
+// pages until the chapter's own declared imagecount is collected, or two
+// consecutive pages add nothing new, or the payload goes empty. (The first
+// version of this script stopped at the first "short" page and silently
+// grabbed only the first 2 images of every chapter — found via imagecount
+// mismatch on 2026-12-23.)
+async function fetchChapterImages(chapterUrl, chapterid, mkey, imagecount) {
   const dir = chapterUrl.replace(/\/1\.html$/, '/');
+  const slug = chapterUrl.split('/')[4];
   const urls = [];
-  for (let page = 1; page <= 200; page++) {
+  const maxPages = Math.min(500, Math.max(30, (imagecount || 0) + 6));
+  let stale = 0;
+  for (let page = 1; page <= maxPages; page++) {
     const api = `${dir}chapterfun.ashx?cid=${chapterid}&page=${page}&key=${encodeURIComponent(mkey || '')}`;
     let msg;
     try {
@@ -337,49 +360,86 @@ async function fetchChapterImages(chapterUrl, chapterid, mkey) {
     } catch (err) {
       if (page === 1) throw err;
       // series-level fallback (the handler also answers from /manga/<slug>/)
-      const alt = `${BASE}/manga/${chapterUrl.split('/')[4]}/chapterfun.ashx?cid=${chapterid}&page=${page}&key=${encodeURIComponent(mkey || '')}`;
+      const alt = `${BASE}/manga/${slug}/chapterfun.ashx?cid=${chapterid}&page=${page}&key=${encodeURIComponent(mkey || '')}`;
       msg = await getText(alt, { referer: chapterUrl });
     }
     if (!msg.trim()) break; // end of chapter
     const arr = unpackImages(msg);
     if (!arr) {
       if (page === 1) throw new Error(`chapterfun.ashx returned unpackable payload for ${chapterUrl}`);
-      break;
+      break; // challenge page mid-walk: keep what we have; mismatch noted below
     }
+    const before = urls.length;
     for (const u of arr) if (!urls.includes(u)) urls.push(u);
-    if (arr.length < 10) break; // short page = last one
+    stale = urls.length === before ? stale + 1 : 0;
+    if (imagecount && urls.length >= imagecount) break;
+    if (stale >= 2) break; // two pages in a row added nothing new
     await sleepJ(PAGE_GAP);
   }
+  if (imagecount && urls.length !== imagecount) {
+    process.stderr.write(`  (note: ${chapterUrl} declares ${imagecount} image(s), chapterfun exposed ${urls.length})\n`);
+  }
   return urls;
+}
+
+/** Chapter page + full chapterfun walk: the image URLs the site exposes for
+ *  this chapter, plus the imagecount the chapter page declares. */
+async function loadChapterImages(chapterUrl) {
+  const page = await getText(chapterUrl);
+  const chapterid = /var\s+chapterid\s*=\s*(\d+)/.exec(page)?.[1];
+  const imagecount = Number(/var\s+imagecount\s*=\s*(\d+)/.exec(page)?.[1] || 0);
+  const mkey = /id="dm5_key"\s+value="([^"]*)"/.exec(page)?.[1] || '';
+  if (!chapterid) throw new Error(`no chapterid on ${chapterUrl}`);
+  await sleepJ(PAGE_GAP);
+  const urls = await fetchChapterImages(chapterUrl, chapterid, mkey, imagecount);
+  return { urls, imagecount };
 }
 
 async function downloadChapter(series, ch, libraryDir, stateFile, state, opts) {
   const folder = path.join(libraryDir, 'Manga', 'Fanfox', series.folder);
   const dest = path.join(folder, `${series.folder} ${fmtCh(ch.chText)}.cbz`);
-  if (fs.existsSync(dest)) return { skipped: true, dest };
-  fs.mkdirSync(folder, { recursive: true });
+  // default (no-delete rule): an existing file is never touched
+  if (fs.existsSync(dest) && !opts.redoIncomplete) return { skipped: true, dest };
 
   const chapterUrl = BASE + ch.href;
-  const page = await getText(chapterUrl);
-  const comicid = /var\s+comicid\s*=\s*(\d+)/.exec(page)?.[1];
-  const chapterid = /var\s+chapterid\s*=\s*(\d+)/.exec(page)?.[1];
-  const mkey = /id="dm5_key"\s+value="([^"]*)"/.exec(page)?.[1] || '';
-  if (!chapterid) throw new Error(`no chapterid on ${chapterUrl}`);
-  void comicid;
-
-  await sleepJ(PAGE_GAP);
-  const urls = await fetchChapterImages(chapterUrl, chapterid, mkey);
+  const { urls, imagecount } = await loadChapterImages(chapterUrl);
   if (!urls.length) throw new Error(`chapter ${ch.chText} exposed no images`);
+
+  if (fs.existsSync(dest)) {
+    // --redo-incomplete: overwrite an existing file ONLY when it holds fewer
+    // images than the site currently exposes (repair for our own incomplete
+    // output from the 2-images-per-chapter bug era; user-sanctioned).
+    const expect = series.pages?.[fmtCh(ch.chText)] ?? urls.length;
+    let have = 0;
+    try {
+      have = new AdmZip(dest).getEntries().filter((e) => !e.isDirectory).length;
+    } catch {
+      /* unreadable — treat as incomplete */
+    }
+    if (have >= expect) return { skipped: true, dest };
+    console.log(`  ↻ ${fmtCh(ch.chText)}: existing file holds ${have}/${expect} images — re-downloading`);
+  }
+  fs.mkdirSync(folder, { recursive: true });
 
   // stage images one at a time (never a burst), then zip
   const staging = path.join('/tmp/opencode/ff-staging', series.slug, `${fmtCh(ch.chText)}-${Date.now()}`);
   fs.mkdirSync(staging, { recursive: true });
   const files = [];
+  const missing = [];
   for (let i = 0; i < urls.length; i++) {
     let u = urls[i];
     if (u.startsWith('//')) u = 'http:' + u;
     const res = await get(u, { referer: chapterUrl, retries: 5 });
-    if (!res.ok) throw new Error(`image ${i + 1}/${urls.length} HTTP ${res.status}`);
+    if (!res.ok) {
+      // site data inconsistency (a declared image 403/404s): skip it visibly
+      // instead of losing the whole chapter — counted and reported below
+      if (res.status === 403 || res.status === 404) {
+        missing.push(`${path.basename(u.split('?')[0])} (HTTP ${res.status})`);
+        await sleepJ(IMG_GAP);
+        continue;
+      }
+      throw new Error(`image ${i + 1}/${urls.length} HTTP ${res.status}`);
+    }
     const ct = res.headers.get('content-type') || '';
     if (!/image\//.test(ct)) throw new Error(`image ${i + 1} not an image (${ct})`);
     const buf = Buffer.from(await res.arrayBuffer());
@@ -390,17 +450,26 @@ async function downloadChapter(series, ch, libraryDir, stateFile, state, opts) {
     files.push(f);
     if (i < urls.length - 1) await sleepJ(IMG_GAP);
   }
+  if (!files.length) throw new Error(`chapter ${ch.chText}: no image could be fetched (${missing.join(', ')})`);
 
   const zip = new AdmZip();
   for (const f of files) zip.addLocalFile(f, '', path.basename(f));
-  zip.writeZip(dest); // create-only: dest did not exist (checked above)
+  // write via a unique temp name then rename: atomic even on the CIFS mount,
+  // never a half-written .cbz. (Rename-over only happens under
+  // --redo-incomplete; by default dest did not exist.)
+  const tmpDest = `${dest}.${process.pid}.tmp`;
+  zip.writeZip(tmpDest);
+  fs.renameSync(tmpDest, dest);
 
   // the only deletion in the pipeline: our own staging dir, post-zip
   fs.rmSync(staging, { recursive: true, force: true });
 
   const mb = (fs.statSync(dest).size / 1048576).toFixed(1);
-  console.log(`  ✓ ${path.basename(dest)} (${files.length} pages, ${mb} MB)`);
-  return { dest, pages: files.length };
+  console.log(
+    `  ✓ ${path.basename(dest)} (${files.length} pages, ${mb} MB)` +
+      (missing.length ? ` — ${missing.length} image(s) unavailable: ${missing.join(', ')}` : '')
+  );
+  return { dest, pages: files.length, missing, shortOfCount: imagecount > 0 && urls.length < imagecount };
 }
 
 // ---------- series ----------
@@ -457,6 +526,10 @@ async function downloadSeries(series, libraryDir, stateFile, state, opts) {
         done++;
         sinceRest++;
         s.chaptersDone = (s.chaptersDone || 0) + 1;
+        s.pages ||= {};
+        s.pages[fmtCh(ch.chText)] = r.pages; // remember what a complete chapter looks like
+        if (r.missing?.length) s.imageMissing = (s.imageMissing || 0) + r.missing.length;
+        if (r.shortOfCount) s.countMismatch = (s.countMismatch || 0) + 1;
         saveState(stateFile, state);
         if (sinceRest >= REST_EVERY) {
           const rest = Math.round(jitter(REST_LONG) / 1000);
@@ -479,7 +552,9 @@ async function downloadSeries(series, libraryDir, stateFile, state, opts) {
   saveState(stateFile, state);
   console.log(
     `  — ${series.title}: ${s.chaptersDone}/${chapters.length} done` +
-      (s.failed.length ? `, ${s.failed.length} failed (${s.failed.slice(0, 5).join(', ')}${s.failed.length > 5 ? '…' : ''})` : '')
+      (s.failed.length ? `, ${s.failed.length} failed (${s.failed.slice(0, 5).join(', ')}${s.failed.length > 5 ? '…' : ''})` : '') +
+      (s.imageMissing ? `, ${s.imageMissing} image(s) unavailable site-side` : '') +
+      (s.countMismatch ? `, ${s.countMismatch} chapter(s) exposed fewer images than declared` : '')
   );
   return s;
 }
@@ -498,7 +573,7 @@ function classify(series, libTitles) {
 // ---------- CLI ----------
 function parseArgs(argv) {
   const args = { _: [] };
-  const bools = new Set(['all-new', 'force']);
+  const bools = new Set(['all-new', 'force', 'redo-incomplete']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
@@ -561,8 +636,17 @@ async function main() {
   // download
   let targets;
   if (args.allNew) {
-    targets = plan.filter((p) => p.cls.kind === 'new' && p.prevStatus !== 'done');
-    const held = plan.filter((p) => p.cls.kind === 'held');
+    // 'new' = not in library yet; PLUS resume anything the state file has an
+    // unfinished entry for (even if classification now says in-library/held —
+    // e.g. our own partial output leaked into a newer DB snapshot). Never
+    // re-touch a series the state file says is done, or a curated skip.
+    targets = plan.filter((p) => {
+      if (p.prevStatus === 'done') return false;
+      if (p.cls.kind === 'skip') return false;
+      if (p.cls.kind === 'new') return true;
+      return Boolean(p.prevStatus);
+    });
+    const held = plan.filter((p) => p.cls.kind === 'held' && !p.prevStatus);
     if (held.length) {
       console.log(`held for review (not downloading): ${held.map((p) => `${p.series.title} [${p.cls.reason}]`).join('; ') || 'none'}`);
     }
