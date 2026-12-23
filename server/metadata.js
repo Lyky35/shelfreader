@@ -99,6 +99,28 @@ function cleanTitle(t) {
     .trim();
 }
 
+/**
+ * The series name behind a dumped single issue. Digital comic dumps name files
+ * by release code, issue number and cover count rather than by the series they
+ * belong to — "200511 New Avengers 011", "199806 Deadpool v1 017", "200810
+ * Wolverine 068 03 of 03 covers". Stripping that scaffolding leaves the series
+ * ("New Avengers", "Deadpool", "Wolverine"), which is what the encyclopedias
+ * actually have an article about. Subtitle-heavy or one-off titles survive as
+ * long strings and simply fail to match, so they are left untouched.
+ */
+function parseSeries(t) {
+  return String(t || '')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ') // (TPB), (Digital), [theCMC] …
+    .replace(/^\s*\d{6}\b/, ' ') // leading six-digit release code
+    .replace(/\bfc only\b/gi, ' ') // "front cover only" dumps
+    .replace(/\b\d{1,2} of \d{1,2} covers?\b/gi, ' ') // "03 of 03 covers"
+    .replace(/\b(?:v|vol\.?|volume)\s*\d+\b/gi, ' ') // v1, Vol. 2, Volume 19
+    .replace(/(\s+\d{1,3})+\s*$/, '') // trailing issue numbers
+    .replace(/[-_.]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** AniList/MangaDex descriptions can carry HTML; keep the text only. */
 function stripHtml(s) {
   return String(s || '')
@@ -331,11 +353,15 @@ async function searchWikipedia(query) {
     `https://en.wikipedia.org/w/api.php?action=query&format=json&formatversion=2` +
       `&list=search&srsearch=${encodeURIComponent(query)}&srlimit=8`
   );
-  const hits = (search?.query?.search || []).map((h) => ({
-    matchTitle: h.title,
-    otherTitles: [],
-    score: matchScore(query, h.title),
-  }));
+  // A disambiguation page ("Spider-Man (disambiguation)") is a list of
+  // subjects, not one — its "summary" is useless, so skip those outright.
+  const hits = (search?.query?.search || [])
+    .filter((h) => !/\(disambiguation\)$/i.test(h.title))
+    .map((h) => ({
+      matchTitle: h.title,
+      otherTitles: [],
+      score: matchScore(query, h.title),
+    }));
   hits.sort((a, b) => b.score - a.score);
   const best = hits[0];
   if (!best || best.score <= 0) return null;
@@ -343,6 +369,8 @@ async function searchWikipedia(query) {
   const sum = await fetchJson(
     `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(best.matchTitle)}`
   );
+  // Backstop for disambiguation pages whose title does not say so.
+  if (sum?.type === 'disambiguation') return null;
   const canonical = sum?.titles?.canonical || best.matchTitle;
   return {
     matchTitle: canonical,
@@ -443,10 +471,16 @@ export async function fetchMetadata(titleId) {
   if (!t) throw new Error('Title not found.');
 
   // Try the title as stored first, then progressively cleaner forms — dump
-  // filenames and scanlation tags defeat exact search otherwise.
+  // filenames and scanlation tags defeat exact search otherwise. Comics dumps
+  // are named by release code and issue number, so the series name behind them
+  // is tried last; it is what the encyclopedias have an article about.
   const queries = [...new Set([t.title, spacedTitle(t.title), cleanTitle(t.title)])].filter(
     Boolean
   );
+  if (t.category === 'Comics') {
+    const series = parseSeries(t.title);
+    if (series && !queries.includes(series)) queries.push(series);
+  }
 
   const candidates = [];
   for (const search of sourcesFor(t)) {
@@ -463,7 +497,13 @@ export async function fetchMetadata(titleId) {
     if (found) candidates.push(found);
     if (candidates[0]?.description) break; // have a synopsis — stop here
   }
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    // Nothing matched. If the title still has no synopsis, record that we
+    // looked, so a bulk re-fetch skips it until the retry window lapses
+    // instead of re-querying the same dead ends on every click.
+    if (!t.description) q.run('UPDATE titles SET meta_tried_at=? WHERE id=?', Date.now(), t.id);
+    return null;
+  }
 
   let { description, coverUrl, source } = candidates[0];
   if (!description) {
@@ -489,14 +529,18 @@ export async function fetchMetadata(titleId) {
   let rating = Number.isFinite(t.meta_score) ? t.meta_score : null;
   if (foundRating != null) rating = foundRating;
 
+  // Ending with no synopsis marks the title as tried (see above); ending with
+  // one clears any earlier try, so it is never skipped while it has a synopsis.
+  const triedAt = description ? null : Date.now();
   q.run(
-    'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=?, genres=?, meta_score=? WHERE id=?',
+    'UPDATE titles SET description=?, meta_source=?, meta_ref=?, meta_fetched_at=?, genres=?, meta_score=?, meta_tried_at=? WHERE id=?',
     description,
     source,
     candidates[0].ref,
     Date.now(),
     genresJson,
     rating,
+    triedAt,
     t.id
   );
 

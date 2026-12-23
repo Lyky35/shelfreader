@@ -547,12 +547,20 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
 // the chain now includes Wikipedia, which knows far more than the
 // book/comic databases alone. Manga without a rating are picked up as well,
 // so an existing library fills in its scores without touching anything else.
+//
+// A title we already looked up and found nothing for is skipped until
+// META_RETRY_AFTER_MS has passed, so pressing the button again does not
+// re-query the thousands of dead ends (single-issue comic dumps, obscure
+// one-shots) that will never match. Fetching a single title is unaffected.
+const META_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   const targets = q.all(
     `SELECT id FROM titles
-      WHERE description IS NULL OR description = ''
-         OR (category = 'Manga' AND meta_score IS NULL)
-      ORDER BY category, title`
+      WHERE (description IS NULL OR description = ''
+             OR (category = 'Manga' AND meta_score IS NULL))
+        AND (meta_tried_at IS NULL OR meta_tried_at < ?)
+      ORDER BY category, title`,
+    Date.now() - META_RETRY_AFTER_MS
   );
   resetMetaJob();
   const started = enqueueMetadata(
