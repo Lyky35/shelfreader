@@ -17,3 +17,6 @@ library/**
 !library/Books/.gitkeep
 !library/Comics/.gitkeep
 !library/Manga/.gitkeep
+
+# mangatown downloader per-chapter image staging (removed by the pipeline)
+.mt-dl-*/
