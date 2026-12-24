@@ -16,7 +16,8 @@ import { q } from './db.js';
  *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
  *                                       -> Open Library -> MangaDex -> AniList
  *   magazines (Mags category)        -> Wikipedia
- *   manga (Manga category)           -> AniList -> MangaDex -> Wikipedia*
+ *   manga (Manga category)           -> AniList -> MangaDex -> MangaTown
+ *                                       -> Wikipedia*
  *   unclassified folders             -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
  *
@@ -27,7 +28,10 @@ import { q } from './db.js';
  * manga ("Superior" the book, "Demon" the concept, cities, bands) are exactly
  * the wrong-metadata failure this prevents. Open Library is never in the
  * Manga chain at all — a wrong synopsis is worse than none, so a manga none
- * of those sources can vouch for stays without metadata.
+ * of those sources can vouch for stays without metadata. MangaTown (the site
+ * the download driver reads from) joins after the databases under the same
+ * exact/starts-with rule: it carries full synopses and covers under the
+ * titles the shelf files actually use, for works the databases don't know.
  */
 
 const UA =
@@ -147,6 +151,22 @@ function stripHtml(s) {
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div)>/gi, '\n')
     .replace(/<[^>]+>/g, '')
+    // Numeric character references first (MangaTown synopses carry &#39;,
+    // &#8217; …); an invalid code point is dropped, never thrown.
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => {
+      try {
+        return String.fromCodePoint(parseInt(h, 16));
+      } catch {
+        return '';
+      }
+    })
+    .replace(/&#(\d+);/g, (_, d) => {
+      try {
+        return String.fromCodePoint(Number(d));
+      } catch {
+        return '';
+      }
+    })
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -175,6 +195,24 @@ async function fetchJson(url, opts = {}, attempt = 0) {
   return res.json();
 }
 
+/** Plain-HTML fetch with the same 429 patience as fetchJson (MangaTown). */
+async function fetchHtml(url, opts = {}, attempt = 0) {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': UA,
+      'Accept-Language': 'en-US,en;q=0.9',
+      ...(opts.referer ? { Referer: opts.referer } : {}),
+    },
+    signal: AbortSignal.timeout(TIMEOUT),
+  });
+  if (res.status === 429 && attempt < 1) {
+    await new Promise((r) => setTimeout(r, 2500));
+    return fetchHtml(url, opts, attempt + 1);
+  }
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return res.text();
+}
+
 // ---------------------------------------------------------------- rate limits
 
 /**
@@ -188,6 +226,7 @@ const SOURCE_MIN_GAP_MS = {
   anilist: 700,
   mangadex: 300,
   openlibrary: 200,
+  mangatown: 2500, // a scrape site, not an API: mirror the download driver's pacing
   wikipedia: 1000, // their API throttles aggressive anonymous clients hard
   comicvine: 1100,
 };
@@ -280,6 +319,64 @@ async function searchMangaDex(query) {
   }
   results.sort((a, b) => b.score - a.score);
   return results[0]?.score > 0 ? results[0] : null;
+}
+
+/**
+ * MangaTown (manga) — the manga-native site the download driver reads from.
+ * Two steps: keyword search, then the series page, which carries the full
+ * synopsis (og:description), a tokenized cover (og:image) and a genre list.
+ * Not an official database, so it is held to the Wikipedia-manga rule: only
+ * exact/starts-with hits (score >= 2) count — a "contains" hit is a different
+ * work more often than not. The cover URL is tokenized and expires, so it
+ * must be downloaded at match time (downloadCover does exactly that).
+ */
+const MT_BASE = 'https://www.mangatown.com';
+
+async function searchMangaTown(query) {
+  await gate('mangatown');
+  const html = await fetchHtml(
+    `${MT_BASE}/search?name=${encodeURIComponent(query)}&name_method=cw&advopts=1`
+  );
+  const hits = [];
+  for (const m of html.matchAll(
+    /<a[^>]*class="manga_cover"[^>]*href="\/manga\/([^"/]+)\/"[^>]*title="([^"]*)"/g
+  )) {
+    hits.push({ slug: m[1], matchTitle: stripHtml(m[2]) });
+  }
+  for (const h of hits) h.score = matchScore(query, h.matchTitle);
+  hits.sort((a, b) => b.score - a.score);
+  const best = hits[0];
+  if (!best || best.score < 2) return null;
+
+  await gate('mangatown');
+  const page = await fetchHtml(`${MT_BASE}/manga/${best.slug}/`, { referer: `${MT_BASE}/` });
+  // An unknown slug redirects to /search; a real series page always carries
+  // the chapter-list block (the download driver's isMangaPage signal).
+  if (!page.includes('chapter_content')) return null;
+
+  const descM = /<meta (?:name|property)="og:description" content="([^"]*)"/.exec(page);
+  const imgM = /<meta (?:name|property)="og:image" content="([^"]*)"/.exec(page);
+  const genreM = /<b>Genre\(s\):<\/b>([\s\S]*?)<\/li>/.exec(page);
+  let coverUrl = imgM ? imgM[1] : null;
+  if (coverUrl && coverUrl.startsWith('//')) coverUrl = 'https:' + coverUrl;
+  return {
+    matchTitle: best.matchTitle,
+    otherTitles: [],
+    description: stripHtml(descM ? descM[1] : '') || null,
+    coverUrl,
+    genres: genreM
+      ? [...genreM[1].matchAll(/<a[^>]*>([^<]+)<\/a>/g)]
+          .map((m) => m[1].trim())
+          .filter(Boolean)
+          .slice(0, 8)
+      : [],
+    source: 'mangatown',
+    ref: best.slug,
+    score: best.score,
+    // fmcdn 403s cover requests without the site's Referer (verified: UA and
+    // Accept are irrelevant, the Referer alone decides).
+    coverReferer: `${MT_BASE}/`,
+  };
 }
 
 /** Open Library subject tags that are library plumbing, not genres. */
@@ -425,14 +522,19 @@ const COVER_EXTS = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.
  * Download a cover into DATA_DIR/covers/ (the library mount is read-only).
  * Replaces any previous downloaded cover for the same title. The spec records
  * which match put the image there (src/ref), so a later match from a
- * different source replaces an outdated or wrong picture. Returns the
- * cover-spec JSON string, or null on failure.
+ * different source replaces an outdated or wrong picture. `opts.referer` is
+ * forwarded when the image host gates on it (MangaTown's tokenized fmcdn
+ * 403s any request without the site's Referer). Returns the cover-spec JSON
+ * string, or null on failure.
  */
-async function downloadCover(titleId, coverUrl, src, ref) {
+async function downloadCover(titleId, coverUrl, src, ref, opts = {}) {
   let res;
   try {
     res = await fetch(coverUrl, {
-      headers: { 'User-Agent': UA },
+      headers: {
+        'User-Agent': UA,
+        ...(opts.referer ? { Referer: opts.referer } : {}),
+      },
       signal: AbortSignal.timeout(TIMEOUT),
     });
   } catch {
@@ -482,12 +584,15 @@ function sourcesFor(t) {
     return [searchWikipedia];
   }
   if (t.category === 'Manga') {
-    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. Wikipedia
-    // only joins when its article reads like the work (see searchWikipedia-
+    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. MangaTown
+    // joins after the databases: it is the site the download driver reads
+    // from, and carries synopses and covers under the titles the shelf files
+    // actually use, for works AniList/MangaDex don't know. Wikipedia only
+    // joins when its article reads like the work (see searchWikipedia-
     // Manga); Open Library never joins: a book titled like a manga is far
     // more often an unrelated book than the print edition, and no description
     // beats a wrong one.
-    return [searchAnilist, searchMangaDex, searchWikipediaManga];
+    return [searchAnilist, searchMangaDex, searchMangaTown, searchWikipediaManga];
   }
   if (t.category === 'Comics') {
     const comicFirst = [];
@@ -506,6 +611,7 @@ function sourcesFor(t) {
 const CHAIN_IDS = new Map([
   [searchAnilist, 'anilist'],
   [searchMangaDex, 'mangadex'],
+  [searchMangaTown, 'mangatown'],
   [searchWikipedia, 'wikipedia'],
   [searchWikipediaManga, 'wikipedia'],
   [searchOpenLibrary, 'openlibrary'],
@@ -589,6 +695,7 @@ export async function fetchMetadata(titleId) {
   let { description, coverUrl, source } = candidates[0];
   let coverSrc = candidates[0].source;
   let coverRef = candidates[0].ref;
+  let coverReferer = candidates[0].coverReferer || null;
   if (!description) {
     const filler = candidates.find((c) => c.description && c.score >= 2);
     if (filler) {
@@ -597,6 +704,7 @@ export async function fetchMetadata(titleId) {
         coverUrl = filler.coverUrl;
         coverSrc = filler.source;
         coverRef = filler.ref;
+        coverReferer = filler.coverReferer || null;
       }
       source = `${candidates[0].source}+${filler.source}`;
     }
@@ -646,7 +754,9 @@ export async function fetchMetadata(titleId) {
   }
   const libraryCover = !!(cur && (cur.file || cur.zip));
   if (coverUrl && !libraryCover && (!cur || cur.src !== coverSrc || cur.ref !== coverRef)) {
-    const fresh = await downloadCover(t.id, coverUrl, coverSrc, coverRef);
+    const fresh = await downloadCover(t.id, coverUrl, coverSrc, coverRef, {
+      referer: coverReferer,
+    });
     if (fresh) {
       coverSpec = fresh;
       q.run('UPDATE titles SET cover=? WHERE id=?', fresh, t.id);
