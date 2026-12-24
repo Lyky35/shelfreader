@@ -517,8 +517,19 @@ function report(row, entry, cached) {
 }
 
 // ---------- download ----------
+// MangaTown chapter URLs are zero-padded to three digits — the site's own
+// links read /manga/<slug>/c008/ and /manga/<slug>/c009.5/. An unpadded c8
+// or c35 answers 200 with a reader-less shell (no total_pages / img#image),
+// which is why every chapter below 100 failed while 100+ worked: padStart is
+// a no-op at three digits, so c100+ was always already canonical.
+const MAX_CHAPTER_FAILS = 5;
+
 async function downloadChapter(slug, chapterNum, destDir, prefix, suffix) {
-  const pageUrl = `${BASE}/manga/${slug}/c${chapterNum}/`;
+  const ch = String(chapterNum);
+  const padded = ch.includes('.')
+    ? ch.replace(/^(\d+)(\D.*)$/, (_, digits, rest) => digits.padStart(3, '0') + rest)
+    : ch.padStart(3, '0');
+  const pageUrl = `${BASE}/manga/${slug}/c${padded}/`;
   const res = await get(pageUrl, { referer: `${BASE}/manga/${slug}/` });
   if (!res.ok) throw new Error(`chapter page HTTP ${res.status}`);
   const html = await res.text();
@@ -663,6 +674,16 @@ async function cmdDownload() {
     const { prefix, suffix } = chapterNaming(row.id, row.title);
     const todo = entry.newChapters
       .filter((n) => !entry.downloaded.includes(n))
+      // Failed chapters are recorded in entry.failed and retried on a
+      // growing cooldown; after MAX_CHAPTER_FAILS they are left alone
+      // instead of being re-queried on every pass (removed chapters and
+      // site-side takedowns answer 200 with a reader-less shell forever).
+      .filter((n) => {
+        const f = entry.failed && entry.failed[n];
+        if (!f) return true;
+        if (f.attempts >= MAX_CHAPTER_FAILS) return false;
+        return Date.now() >= (f.nextRetryAt || 0);
+      })
       .slice(0, maxChapters || undefined);
     if (!todo.length) {
       console.log(`✓ ${title}: nothing new to download`);
@@ -682,6 +703,11 @@ async function cmdDownload() {
         }
       } catch (err) {
         console.error(`  ✗ chapter ${n}: ${err.message}`);
+        const failed = (entry.failed ||= {});
+        const rec = (failed[n] ||= { attempts: 0, nextRetryAt: 0 });
+        rec.attempts++;
+        rec.nextRetryAt = Date.now() + 6 * 3600 * 1000 * 2 ** (rec.attempts - 1);
+        saveState();
       }
     }
   }
