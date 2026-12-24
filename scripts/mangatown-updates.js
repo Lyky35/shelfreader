@@ -545,16 +545,47 @@ async function downloadChapter(slug, chapterNum, destDir, prefix, suffix) {
   // Keep the first page's prefix and start number, then walk total_pages.
   const IMG_RE = /([A-Za-z]?)(\d+)(\.\d+)?\.(jpe?g|png|webp|gif)(\?[^"']*)?$/i;
   const m0 = IMG_RE.exec(src);
-  if (!m0) throw new Error(`cannot derive page URLs from ${src}`);
-  const [whole, letter, digits, , extRaw, query = ''] = m0;
-  const ext = extRaw.toLowerCase();
-  const start = parseInt(digits, 10);
-  const pad = Math.max(digits.length, String(start + total - 1).length);
+  let ext, start, pad, urlFor;
+  if (m0) {
+    const [whole, letter, digits, , extRaw, query = ''] = m0;
+    ext = extRaw.toLowerCase();
+    start = parseInt(digits, 10);
+    pad = Math.max(digits.length, String(start + total - 1).length);
+    urlFor = (p) => src.slice(0, m0.index) + letter + String(p).padStart(pad, '0') + '.' + ext + query;
+  } else {
+    // Signed-CDN chapters (e.g. decimal chapters served from zjcdn's
+    // "compressed/" dirs) embed a per-page signature in the filename, so
+    // page numbers cannot be incremented into the next URL. The reader
+    // serves each page as <chapter>/N.html and every such page carries its
+    // own signed image URL (verified on #DRCL c007.5: r001-001b…,
+    // r002-001e…, r003-abae… all differ), so walk those instead.
+    const extM = /\.(jpe?g|png|webp|gif)/i.exec(src);
+    if (!extM) throw new Error(`cannot derive page URLs from ${src}`);
+    ext = extM[1].toLowerCase();
+    start = 1;
+    pad = Math.max(3, String(total).length);
+    urlFor = async (p) => {
+      const ph = await get(`${pageUrl}${p}.html`, { referer: pageUrl });
+      if (!ph.ok) throw new Error(`page ${p}/${total}: reader page HTTP ${ph.status}`);
+      const pimg = /<img\s+src="([^"]+)"\s+id="image"/.exec(await ph.text());
+      if (!pimg) throw new Error(`page ${p}/${total}: no image in reader page`);
+      const iu = pimg[1];
+      return iu.startsWith('//') ? 'https:' + iu : iu;
+    };
+  }
+  const cbzName = `${prefix} ${chapterNum}${suffix ? ' ' + suffix : ''}.cbz`;
+  const dest = path.join(destDir, cbzName);
+  if (fs.existsSync(dest)) {
+    // An earlier attempt may have landed this chapter (a failed run
+    // retried after a backoff) — check before spending a request on pages.
+    console.log(`  – ${cbzName} already exists, skipping`);
+    return { skipped: true };
+  }
   const dir = fs.mkdtempSync(path.join(ROOT, '.mt-dl-'));
   const files = [];
   try {
     for (let p = start; p < start + total; p++) {
-      const url = src.slice(0, m0.index) + letter + String(p).padStart(pad, '0') + '.' + ext + query;
+      const url = await urlFor(p);
       const imgOpts = {
         referer: pageUrl,
         headers: { Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8' },
@@ -589,10 +620,8 @@ async function downloadChapter(slug, chapterNum, destDir, prefix, suffix) {
     if (!files.length) throw new Error('no pages downloaded');
     const zip = new AdmZip();
     for (const f of files) zip.addLocalFile(f, '', path.basename(f));
-    const num = String(chapterNum).replace(/\./g, '.');
-    const cbzName = `${prefix} ${num}${suffix ? ' ' + suffix : ''}.cbz`;
-    const dest = path.join(destDir, cbzName);
     if (fs.existsSync(dest)) {
+      // race-safe second look: the file appeared while pages were downloading
       console.log(`  – ${cbzName} already exists, skipping`);
       return { skipped: true };
     }
