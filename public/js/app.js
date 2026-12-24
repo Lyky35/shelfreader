@@ -6,7 +6,7 @@ const topbar = document.getElementById('topbar');
 let me = null;
 let activeReader = null;
 let categories = null; // cached category names
-const libState = { cat: 'all', status: 'all', sort: 'default', q: '', genre: '', mark: '' };
+const libState = { cat: 'all', status: 'all', sort: 'newest', q: '', genre: '', mark: '' };
 let refreshGrid = null; // set while the library page is on screen
 
 // ---------------------------------------------------------------- router
@@ -362,7 +362,7 @@ async function renderDashboard() {
 async function renderLibrary(params) {
   libState.cat = params.get('cat') || 'all';
   libState.status = params.get('status') || 'all';
-  libState.sort = params.get('sort') || 'default';
+  libState.sort = params.get('sort') || 'newest';
   libState.q = params.get('q') || '';
   libState.genre = params.get('genre') || '';
   libState.mark = params.get('mark') || '';
@@ -386,9 +386,9 @@ async function renderLibrary(params) {
         <option value="mark:later" title="Show the read-later list only">&#x1F516; Read later</option>
       </select>
       <select data-sort title="Sort by">
+        <option value="newest">Newest added</option>
         <option value="default">Title</option>
         <option value="recent">Recently read</option>
-        <option value="newest">Newest added</option>
         <option value="rating">Rating</option>
       </select>
       <input type="text" placeholder="Search titles&hellip;" data-search>
