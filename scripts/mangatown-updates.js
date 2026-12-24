@@ -544,7 +544,15 @@ async function downloadChapter(slug, chapterNum, destDir, prefix, suffix) {
   // Berserk 363), and some chapters number pages from 000 instead of 001.
   // Keep the first page's prefix and start number, then walk total_pages.
   const IMG_RE = /([A-Za-z]?)(\d+)(\.\d+)?\.(jpe?g|png|webp|gif)(\?[^"']*)?$/i;
-  const m0 = IMG_RE.exec(src);
+  // Signed-CDN filenames (zjcdn "compressed/" dirs): <letter><nnn>-<64 hex>.jpg.
+  // IMG_RE must NOT be allowed to see them: its tail-fragment match "succeeds"
+  // on the hash's last letters+digits ("…d0.jpg" -> start 0, "…69261136.jpg" ->
+  // start 69261136) and the loop then fabricates URLs that do not exist — that
+  // was the #DRCL 13-24 failure wave. Detection is structural instead: a dash
+  // followed by a long hex run before the extension. Sequential names in the
+  // same dirs ("q000.jpg", chapter 26) never carry it and keep deriving.
+  const SIGNED_RE = /-[0-9a-f]{16,}\.(jpe?g|png|webp|gif)(\?[^"']*)?$/i;
+  const m0 = SIGNED_RE.test(src) ? null : IMG_RE.exec(src);
   let ext, start, pad, urlFor;
   if (m0) {
     const [whole, letter, digits, , extRaw, query = ''] = m0;
