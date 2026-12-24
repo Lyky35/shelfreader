@@ -68,4 +68,9 @@ export const config = {
   // Automatically look up description+cover for titles that have none,
   // right after they are scanned. AUTO_METADATA=false disables it.
   autoMetadata: String(process.env.AUTO_METADATA ?? fileConfig.autoMetadata ?? 'true') !== 'false',
+  // Optional API key for the metadata routes (PUT /api/title/:id/metadata,
+  // GET /api/metadata/search). When set, those accept `X-API-KEY: <key>` (or
+  // `Authorization: Bearer <key>`) instead of a session cookie — for scripts
+  // and assistants fixing metadata by hand. Empty = session-cookie only.
+  apiKey: process.env.SHELFREADER_API_KEY || fileConfig.apiKey || '',
 };

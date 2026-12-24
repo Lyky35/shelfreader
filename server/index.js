@@ -24,8 +24,9 @@ import {
   setSessionCookie,
   clearSessionCookie,
   requireAuth,
+  requireMetaAuth,
 } from './auth.js';
-import { chainSourcesFor } from './metadata.js';
+import { chainSourcesFor, searchCandidates, setManualMetadata } from './metadata.js';
 
 // fs.promises (the scan's parallel folder/archive I/O) runs on libuv's thread
 // pool, which defaults to 4 threads. Widen it so SCAN_CONCURRENCY above 4
@@ -244,7 +245,7 @@ app.get('/api/library', requireAuth, (req, res) => {
       FROM titles t
       LEFT JOIN progress p ON p.title_id = t.id AND p.user_id = ?
       LEFT JOIN chapters c ON c.id = p.chapter_id
-     WHERE 1=1${where}`;
+     WHERE t.missing_at IS NULL${where}`;
 
   const total = q.get(`SELECT COUNT(*) AS c ${from}`, ...params).c;
 
@@ -325,8 +326,11 @@ app.get('/api/genres', requireAuth, (req, res) => {
   const { category } = req.query;
   const rows =
     category && category !== 'all'
-      ? q.all('SELECT genres FROM titles WHERE genres IS NOT NULL AND category = ?', category)
-      : q.all('SELECT genres FROM titles WHERE genres IS NOT NULL');
+      ? q.all(
+          'SELECT genres FROM titles WHERE genres IS NOT NULL AND category = ? AND missing_at IS NULL',
+          category
+        )
+      : q.all('SELECT genres FROM titles WHERE genres IS NOT NULL AND missing_at IS NULL');
   const counts = new Map();
   for (const r of rows) {
     for (const g of parseGenres(r.genres)) counts.set(g, (counts.get(g) || 0) + 1);
@@ -511,7 +515,7 @@ app.post('/api/title/:id/reset', requireAuth, (req, res) => {
 });
 
 app.get('/api/stats', requireAuth, (req, res) => {
-  const total = q.get('SELECT COUNT(*) AS n FROM titles').n;
+  const total = q.get('SELECT COUNT(*) AS n FROM titles WHERE missing_at IS NULL').n;
   const mine = q.get(
     `SELECT
         COUNT(*) AS started,
@@ -528,7 +532,7 @@ app.get('/api/stats', requireAuth, (req, res) => {
          FROM progress p
          JOIN titles t ON t.id = p.title_id
          LEFT JOIN chapters c ON c.id = p.chapter_id
-        WHERE p.user_id = ? AND p.finished = 0
+        WHERE p.user_id = ? AND p.finished = 0 AND t.missing_at IS NULL
         ORDER BY p.updated_at DESC LIMIT 8`,
       req.user.id
     )
@@ -579,7 +583,7 @@ app.get('/api/status', requireAuth, (req, res) => {
   res.json({
     scanning: scanState.running,
     scanned: scanState.titles,
-    removed: scanState.removed,
+    missing: scanState.missing,
     metadata: metadataStatus(),
   });
 });
@@ -590,7 +594,15 @@ app.get('/api/status', requireAuth, (req, res) => {
 // waits for that title's result (several tabs waiting share one lookup).
 app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
   const id = Number(req.params.id);
-  if (!getTitle(id)) return res.status(404).json({ error: 'Not found.' });
+  const existing = getTitle(id);
+  if (!existing) return res.status(404).json({ error: 'Not found.' });
+  if (existing.meta_manual_at) {
+    return res.status(409).json({
+      error:
+        'This title has manually edited metadata — automatic lookups are locked. ' +
+        'Unlock with PUT /api/title/:id/metadata {"manual": false} to hand it back to the chain.',
+    });
+  }
   try {
     const msg = await fetchOneMetadata(id);
     if (msg.error) {
@@ -600,6 +612,44 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
       return res.status(404).json({ error: 'No match found for this title on any metadata source.' });
     }
     res.json(msg.result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Manual metadata override — the repair path for wrong or missing matches.
+// Every field is optional; only the ones present are written, and any edit
+// locks the title (meta_manual_at) so no automatic chain or fetch-all run can
+// overwrite it until {"manual": false} unlocks it. Accepts the session cookie
+// or, when SHELFREADER_API_KEY is set, an X-API-KEY / Bearer token.
+app.put('/api/title/:id/metadata', requireMetaAuth, async (req, res) => {
+  try {
+    const out = await setManualMetadata(req.params.id, req.body);
+    if (out.error) return res.status(out.status).json({ error: out.error });
+    res.json(out.title);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Candidate search for hand-fixing: one best hit per source in the category's
+// chain (category omitted -> the generic book/manga chain), with per-source
+// errors reported instead of thrown. Use the hit's coverUrl/coverReferer with
+// PUT /api/title/:id/metadata to apply it.
+app.get('/api/metadata/search', requireMetaAuth, async (req, res) => {
+  const query = String(req.query.q || '').trim();
+  if (!query || query.length > 200) {
+    return res.status(400).json({ error: 'Provide ?q= with 1-200 characters.' });
+  }
+  const category = req.query.category ? String(req.query.category) : null;
+  if (category && !config.defaultCategories.includes(category)) {
+    return res
+      .status(400)
+      .json({ error: `category must be one of: ${config.defaultCategories.join(', ')}.` });
+  }
+  try {
+    const { results, errors } = await searchCandidates(query, category);
+    res.json({ query, category, results, errors });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -627,6 +677,13 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
 // what is stored: a chain match replaces a book-source one, a title the chain
 // does not know loses its stale description (see fetchMetadata's clear rule),
 // and a match from a different source refreshes its downloaded cover.
+//
+// Titles with manually edited metadata (PUT /api/title/:id/metadata) are
+// excluded from every mode, force included — a hand-corrected record is not
+// something a bulk run may overwrite. Unlock them first to hand them back.
+// Titles marked missing (file not on disk) are skipped too: the shelf hides
+// them, so there is nothing to display a synopsis or cover for — a later run
+// picks them up once the files are back.
 const META_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   const { force, category, categories } = req.body || {};
@@ -634,17 +691,24 @@ app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   let ids;
   if (force) {
     ids = q.all(
-      `SELECT id FROM titles${cats ? ` WHERE category IN (${cats.map(() => '?').join(', ')})` : ''} ORDER BY category, title`,
-      cats || []
+      `SELECT id FROM titles WHERE missing_at IS NULL${cats ? ` AND category IN (${cats.map(() => '?').join(', ')})` : ''} ORDER BY category, title`,
+      ...(cats || [])
     ).map((r) => r.id);
   } else {
+    // The category narrowing applies here too — it used to only filter the
+    // force branch, so an ordinary { categories: ['Mags'] } run silently
+    // queued the whole library.
+    const catClause = cats ? ` AND category IN (${cats.map(() => '?').join(', ')})` : '';
     ids = new Set(
       q.all(
         `SELECT id FROM titles
           WHERE (description IS NULL OR description = ''
                  OR (category = 'Manga' AND meta_score IS NULL))
-            AND (meta_tried_at IS NULL OR meta_tried_at < ?)`,
-        Date.now() - META_RETRY_AFTER_MS
+            AND (meta_tried_at IS NULL OR meta_tried_at < ?)
+            AND meta_manual_at IS NULL
+            AND missing_at IS NULL${catClause}`,
+        Date.now() - META_RETRY_AFTER_MS,
+        ...(cats || [])
       ).map((r) => r.id)
     );
     // Stored metadata whose source the category's current chain no longer
@@ -653,7 +717,8 @@ app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
     // ordinary button repairs wrong-source entries, descriptions included,
     // without needing a forced run.
     for (const r of q.all(
-      'SELECT id, category, meta_source FROM titles WHERE meta_source IS NOT NULL AND description IS NOT NULL AND description != \'\''
+      `SELECT id, category, meta_source FROM titles WHERE meta_source IS NOT NULL AND description IS NOT NULL AND description != '' AND meta_manual_at IS NULL AND missing_at IS NULL${catClause}`,
+      ...(cats || [])
     )) {
       const chain = chainSourcesFor(r.category, null);
       if (!r.meta_source.split('+').some((s) => chain.includes(s))) ids.add(r.id);
@@ -662,7 +727,8 @@ app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   }
   resetMetaJob();
   const started = enqueueMetadata(ids, { job: true });
-  res.json({ started, running: metadataStatus().running });
+  const heldManual = q.get('SELECT COUNT(*) AS n FROM titles WHERE meta_manual_at IS NOT NULL').n;
+  res.json({ started, running: metadataStatus().running, heldManual });
 });
 
 app.get('/api/metadata/status', requireAuth, (req, res) => {

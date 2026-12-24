@@ -658,8 +658,10 @@ function ingestTitleInTx(info, category) {
         // unreadable old spec — replace it with the library value
       }
     }
+    // missing_at=NULL: the file is on disk again — the title reappears on the
+    // shelf with all its progress, marks and metadata intact.
     q.run(
-      'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=? WHERE id=?',
+      'UPDATE titles SET title=?, subcat=?, kind=?, cover=?, page_count=?, chapter_count=?, path=?, missing_at=NULL WHERE id=?',
       info.title,
       info.subcat,
       info.kind,
@@ -1008,10 +1010,10 @@ function migrateProgressFrom(old, category) {
  *   { type: 'skipped',  title, category, subcat, path, ageMs }
  *   { type: 'settle',   pass, maxPasses, count, waitMs }
  *   { type: 'gone',     title, category, path }
- *   { type: 'deferred-removals', category, count, ageMs }
+ *   { type: 'deferred-missing', category, count, ageMs }
  *   { type: 'title-error', title, category, error }
- *   { type: 'removed',  id, title }
- *   { type: 'done',     summary: { categories, titles, chapters, removed,
+ *   { type: 'missing',  id, title }
+ *   { type: 'done',     summary: { categories, titles, chapters, missing,
  *                                  skipped } }
  */
 export async function* scanLibraryStream(delayMs = 0) {
@@ -1033,7 +1035,7 @@ export async function* scanLibraryStream(delayMs = 0) {
     categories = [];
   }
 
-  const summary = { categories: 0, titles: 0, chapters: 0, removed: 0, skipped: 0 };
+  const summary = { categories: 0, titles: 0, chapters: 0, missing: 0, skipped: 0 };
   const skippedTitles = []; // titles still being written — re-checked after the pass
   yield { type: 'start', categories };
 
@@ -1041,8 +1043,11 @@ export async function* scanLibraryStream(delayMs = 0) {
     yield { type: 'category', name: category };
     const catDir = path.join(root, category);
 
-    // Titles removed from disk
-    const existing = q.all('SELECT id, path, title FROM titles WHERE category = ?', category);
+    // Titles whose files are not on disk — marked missing, never deleted
+    const existing = q.all(
+      'SELECT id, path, title, missing_at FROM titles WHERE category = ? AND missing_at IS NULL',
+      category
+    );
     const keepPaths = new Set();
 
     // Titles found so far, written in batches (bulk load) when the batch is
@@ -1096,21 +1101,25 @@ export async function* scanLibraryStream(delayMs = 0) {
     // Removals only when the category directory has been quiet for the
     // stability window: a library that is being reorganised right now must
     // not lose titles (and their reading progress) to a half-finished move.
+    // "Removal" marks the row missing — it is never deleted (no-delete rule):
+    // the shelf hides it, progress/marks/metadata stay, and a file that
+    // returns clears the mark on a later scan. A mount that disappears or
+    // comes back empty therefore cannot wipe the library out of the DB.
     const catAgeMs = Date.now() - (await ownMtimeAsync(catDir));
     if (config.stableWindowMs > 0 && catAgeMs < config.stableWindowMs) {
       const doomed = existing.filter((old) => !keepPaths.has(old.path));
       if (doomed.length) {
-        yield { type: 'deferred-removals', category, count: doomed.length, ageMs: catAgeMs };
+        yield { type: 'deferred-missing', category, count: doomed.length, ageMs: catAgeMs };
       }
     } else {
       for (const old of existing) {
         if (!keepPaths.has(old.path)) {
           // the file may live on as a chapter of a merged series — carry the
-          // reading state over before the row goes
+          // reading state over to the series that absorbed it
           migrateProgressFrom(old, category);
-          q.run('DELETE FROM titles WHERE id = ?', old.id);
-          summary.removed++;
-          yield { type: 'removed', id: old.id, title: old.title };
+          q.run('UPDATE titles SET missing_at=? WHERE id=?', Date.now(), old.id);
+          summary.missing++;
+          yield { type: 'missing', id: old.id, title: old.title };
         }
       }
     }
@@ -1118,18 +1127,25 @@ export async function* scanLibraryStream(delayMs = 0) {
   }
 
   // Titles whose whole category directory disappeared — also deferred while
-  // the library root is being reorganised.
+  // the library root is being reorganised. Marked missing, never deleted.
   const allCats = q.all('SELECT DISTINCT category FROM titles');
   const rootAgeMs = Date.now() - (await ownMtimeAsync(root));
   const rootQuiet = config.stableWindowMs <= 0 || rootAgeMs >= config.stableWindowMs;
   for (const { category } of allCats) {
     if (!categories.includes(category)) {
       if (rootQuiet) {
-        const res = q.run('DELETE FROM titles WHERE category = ?', category);
-        summary.removed += res.changes;
+        const res = q.run(
+          'UPDATE titles SET missing_at=? WHERE category=? AND missing_at IS NULL',
+          Date.now(),
+          category
+        );
+        summary.missing += res.changes;
       } else {
-        const { c } = q.get('SELECT COUNT(*) AS c FROM titles WHERE category = ?', category);
-        yield { type: 'deferred-removals', category, count: c, ageMs: rootAgeMs };
+        const { c } = q.get(
+          'SELECT COUNT(*) AS c FROM titles WHERE category = ? AND missing_at IS NULL',
+          category
+        );
+        yield { type: 'deferred-missing', category, count: c, ageMs: rootAgeMs };
       }
     }
   }

@@ -60,7 +60,7 @@ export function broadcast(event, data) {
 
 // ---------------------------------------------------------------- scan worker
 
-export const scanState = { running: false, titles: 0, removed: 0 };
+export const scanState = { running: false, titles: 0, missing: 0 };
 
 let scanWorker = null;
 
@@ -73,7 +73,7 @@ export function startScan() {
   if (scanWorker) return false;
   scanState.running = true;
   scanState.titles = 0;
-  scanState.removed = 0;
+  scanState.missing = 0;
   log('scan', 'starting background scan on a worker thread …');
 
   // TX_LOG_ROLE gives each thread its own transaction log, so compaction can
@@ -89,8 +89,8 @@ export function startScan() {
       // up on the metadata worker right away (can be disabled with
       // AUTO_METADATA=false).
       if (config.autoMetadata) autoEnqueueMetadata(ev.id);
-    } else if (ev.type === 'removed') {
-      scanState.removed++;
+    } else if (ev.type === 'missing') {
+      scanState.missing++;
     } else if (ev.type === 'exit') {
       scanWorker = null;
       scanState.running = false;
@@ -217,8 +217,8 @@ export function enqueueMetadata(ids, { job = false } = {}) {
 /** Auto-metadata for a scanned title: only if it still lacks everything. */
 function autoEnqueueMetadata(id) {
   try {
-    const t = q.get('SELECT description, meta_source FROM titles WHERE id = ?', id);
-    if (t && !t.description && !t.meta_source) enqueueMetadata([id]);
+    const t = q.get('SELECT description, meta_source, meta_manual_at FROM titles WHERE id = ?', id);
+    if (t && !t.description && !t.meta_source && !t.meta_manual_at) enqueueMetadata([id]);
   } catch (err) {
     logError('metadata', `could not check title ${id} for auto-fetch`, err);
   }

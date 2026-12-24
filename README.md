@@ -321,6 +321,7 @@ Environment variables or a `config.json` in the project root (env wins):
 | `STABLE_WINDOW_MS` | `60000`      | titles changed within this window count as "still being written" — skipped, then auto re-checked; `0` disables |
 | `AUTO_METADATA`  | `true`         | look up description + cover automatically for scanned titles |
 | `COMICVINE_API_KEY` | (empty)      | optional — enables ComicVine for comics lookups (free key at comicvine.gamespot.com/api) |
+| `SHELFREADER_API_KEY` | (empty)    | optional — when set, the metadata routes also accept `X-API-KEY: <key>` (or `Authorization: Bearer <key>`) instead of a session cookie, for scripts fixing metadata by hand |
 
 ```json
 { "port": 8080, "libraryDir": "/srv/books" }
@@ -344,6 +345,31 @@ All `/api/*` routes except auth require the session cookie:
 - `GET /api/status` — scan + metadata worker state
 - `GET /api/events` — SSE stream of scan/metadata progress
 - `POST /api/title/:id/metadata`, `POST /api/metadata/fetch-all`, `GET /api/metadata/status`
+- `PUT /api/title/:id/metadata` — manual metadata override (see below)
+- `GET /api/metadata/search?q=&category=` — one best candidate per source, for hand-fixing
+
+### Manual metadata
+
+When the automatic chain matched the wrong work (or nothing at all), the
+metadata can be corrected by hand instead of waiting for a better match:
+
+```bash
+# find candidates (one best hit per source in the category's chain)
+curl -s -H "X-API-KEY: $KEY" 'http://host:3000/api/metadata/search?q=Superior&category=Manga'
+
+# apply: any of description, genres, meta_source, meta_ref, meta_score,
+# coverUrl (+ coverReferer for hosts that gate on it, e.g. MangaTown)
+curl -s -X PUT -H "X-API-KEY: $KEY" -H 'Content-Type: application/json' \
+  -d '{"description":"...","meta_source":"mangatown","meta_ref":"superior","coverUrl":"https://..."}' \
+  http://host:3000/api/title/18350/metadata
+```
+
+Any edit locks the title (`meta_manual_at`): fetch-all, force re-fetches and
+auto-metadata skip locked titles, and the single-title lookup answers 409, so
+nothing automatic can overwrite a hand-corrected record. `{"manual": false}`
+unlocks it again. Covers are downloaded into `DATA_DIR/covers` like fetched
+ones; a failed cover download changes nothing. The routes accept the session
+cookie as usual, or `X-API-KEY` when `SHELFREADER_API_KEY` is set.
 
 ## Development
 

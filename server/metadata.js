@@ -622,6 +622,170 @@ export function chainSourcesFor(category, kind) {
 }
 
 /**
+ * Candidate search for hand-fixing metadata (GET /api/metadata/search): runs
+ * the category's chain and returns each source's best hit — the automatic
+ * chain collapses to a single winner, but here one result per source lets a
+ * human compare them side by side. `category` null uses the generic fallback
+ * chain. A source that errors is reported in `errors`, never thrown: one dead
+ * database must not hide the others. Results carry everything setManualMetadata
+ * accepts (coverUrl + coverReferer included, so a hit can be applied as-is).
+ */
+export async function searchCandidates(query, category = null, kind = null) {
+  const sources = category
+    ? sourcesFor({ category, kind })
+    : [searchAnilist, searchMangaDex, searchWikipedia, searchOpenLibrary];
+  const results = [];
+  const errors = [];
+  for (const search of sources) {
+    try {
+      const hit = await search(query);
+      if (hit) {
+        results.push({
+          source: hit.source,
+          ref: hit.ref,
+          title: hit.matchTitle,
+          otherTitles: hit.otherTitles || [],
+          score: Number.isFinite(hit.score) ? hit.score : null,
+          description: hit.description || null,
+          coverUrl: hit.coverUrl || null,
+          coverReferer: hit.coverReferer || null,
+          genres: hit.genres || [],
+          rating: hit.rating ?? null,
+        });
+      }
+    } catch (err) {
+      errors.push({ source: search.name.replace(/^search/, '').toLowerCase(), error: err.message });
+    }
+  }
+  results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+  return { results, errors };
+}
+
+/**
+ * Manual metadata override (PUT /api/title/:id/metadata) — the repair path
+ * when the automatic chain matched the wrong work or found nothing. Every
+ * field is optional; only the ones present are written, and any edit locks
+ * the title (`meta_manual_at`) so no automatic chain or fetch-all run can
+ * overwrite it until it is unlocked with {"manual": false}. This endpoint is
+ * the one place metadata is allowed to change by decree: the no-silent-loss
+ * rule is about the pipeline guessing, not about a human correcting a record.
+ * A coverUrl is downloaded through the same path as a fetch (DATA_DIR/covers,
+ * old downloaded image replaced only after the new one is in hand); library
+ * covers (file/zip) are left alone — point coverUrl at the right image.
+ */
+export async function setManualMetadata(titleId, body) {
+  const t = q.get('SELECT * FROM titles WHERE id = ?', Number(titleId));
+  if (!t) return { status: 404, error: 'Title not found.' };
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, error: 'Body must be a JSON object.' };
+  }
+  const allowed = ['description', 'genres', 'meta_source', 'meta_ref', 'meta_score', 'coverUrl', 'coverReferer', 'manual'];
+  for (const k of Object.keys(body)) {
+    if (!allowed.includes(k)) {
+      return { status: 400, error: `Unknown field "${k}". Allowed: ${allowed.join(', ')}.` };
+    }
+  }
+
+  let manualAt;
+  if (body.manual !== undefined) {
+    if (typeof body.manual !== 'boolean') return { status: 400, error: '"manual" must be a boolean.' };
+    manualAt = body.manual ? Date.now() : null;
+  } else {
+    manualAt = Date.now(); // editing a field implies locking, unless unlocked explicitly
+  }
+
+  const sets = [];
+  const params = [];
+  const str = (v, max, field) => {
+    if (typeof v !== 'string' || !v.trim() || v.length > max) {
+      throw { status: 400, error: `"${field}" must be a non-empty string (≤${max} chars).` };
+    }
+    return v.trim();
+  };
+  try {
+    if (body.description !== undefined) {
+      sets.push('description=?');
+      params.push(str(body.description, 20000, 'description'));
+    }
+    if (body.genres !== undefined) {
+      if (
+        !Array.isArray(body.genres) ||
+        body.genres.length > 12 ||
+        body.genres.some((g) => typeof g !== 'string' || !g.trim() || g.length > 60)
+      ) {
+        throw { status: 400, error: '"genres" must be 1-12 non-empty strings (≤60 chars each).' };
+      }
+      sets.push('genres=?');
+      params.push(JSON.stringify(body.genres.map((g) => g.trim())));
+    }
+    if (body.meta_source !== undefined) {
+      sets.push('meta_source=?');
+      params.push(str(body.meta_source, 200, 'meta_source'));
+    }
+    if (body.meta_ref !== undefined) {
+      sets.push('meta_ref=?');
+      params.push(str(body.meta_ref, 500, 'meta_ref'));
+    }
+    if (body.meta_score !== undefined) {
+      if (!Number.isInteger(body.meta_score) || body.meta_score < 0 || body.meta_score > 100) {
+        throw { status: 400, error: '"meta_score" must be an integer 0-100.' };
+      }
+      sets.push('meta_score=?');
+      params.push(body.meta_score);
+    }
+    if (body.coverReferer !== undefined && typeof body.coverReferer !== 'string') {
+      throw { status: 400, error: '"coverReferer" must be a string.' };
+    }
+  } catch (e) {
+    return { status: e.status || 400, error: e.error };
+  }
+
+  // Cover: downloaded first, DB written only once the image is in hand — a
+  // failed download changes nothing. downloadCover replaces the previous
+  // downloaded cover (title-<id>.* files) but never library covers.
+  let coverSpec = t.cover;
+  let coverUpdated = false;
+  if (body.coverUrl !== undefined) {
+    if (typeof body.coverUrl !== 'string' || !/^https?:\/\//.test(body.coverUrl) || body.coverUrl.length > 2000) {
+      return { status: 400, error: '"coverUrl" must be an http(s) URL (≤2000 chars).' };
+    }
+    const ref = typeof body.meta_ref === 'string' && body.meta_ref.trim() ? body.meta_ref.trim() : body.coverUrl;
+    const fresh = await downloadCover(t.id, body.coverUrl, 'manual', ref, {
+      referer: typeof body.coverReferer === 'string' ? body.coverReferer : undefined,
+    });
+    if (!fresh) {
+      return {
+        status: 422,
+        error: 'Cover download failed (unreachable host, non-image response, or expired URL). Nothing was changed — try a coverReferer if the host gates on it (e.g. MangaTown).',
+      };
+    }
+    coverSpec = fresh;
+    coverUpdated = true;
+  }
+
+  if (sets.length || coverUpdated) {
+    if (coverUpdated) {
+      sets.push('cover=?');
+      params.push(coverSpec);
+    }
+    sets.push('meta_manual_at=?');
+    params.push(manualAt);
+    q.run(`UPDATE titles SET ${sets.join(', ')} WHERE id=?`, ...params, t.id);
+  } else if (body.manual !== undefined) {
+    // unlock-only request
+    q.run('UPDATE titles SET meta_manual_at=? WHERE id=?', manualAt, t.id);
+  } else {
+    return { status: 400, error: 'Nothing to update — send at least one field.' };
+  }
+
+  const row = q.get(
+    'SELECT id, title, description, meta_source, meta_ref, meta_fetched_at, genres, meta_score, cover, meta_manual_at FROM titles WHERE id=?',
+    t.id
+  );
+  return { status: 200, title: { ...row, has_cover: !!row.cover, manual: !!row.meta_manual_at } };
+}
+
+/**
  * Fetch description, cover, genres and rating for one title. Updates the DB
  * and returns { description, has_cover, meta_source, genres, rating } — or
  * null when no source had a plausible match. Existing covers are never
@@ -635,6 +799,11 @@ export function chainSourcesFor(category, kind) {
 export async function fetchMetadata(titleId) {
   const t = q.get('SELECT * FROM titles WHERE id = ?', Number(titleId));
   if (!t) throw new Error('Title not found.');
+
+  // Manually edited metadata is law: a title locked through
+  // PUT /api/title/:id/metadata keeps its hand-corrected record until the
+  // lock is lifted there. No chain, no clear rule, no bulk run touches it.
+  if (t.meta_manual_at) return null;
 
   // Try the title as stored first, then progressively cleaner forms — dump
   // filenames and scanlation tags defeat exact search otherwise. Comics dumps

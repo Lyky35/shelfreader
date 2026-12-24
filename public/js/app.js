@@ -104,7 +104,7 @@ function handleScanEvent(ev) {
     scanCount++;
     showScanBadge(`Scanning… ${scanCount} title${scanCount === 1 ? '' : 's'}`);
     scheduleGridRefresh();
-  } else if (ev.type === 'removed') {
+  } else if (ev.type === 'missing') {
     scheduleGridRefresh();
   } else if (ev.type === 'settle') {
     showScanBadge(
@@ -114,7 +114,7 @@ function handleScanEvent(ev) {
   } else if (ev.type === 'done') {
     hideScanBadge();
     const s = ev.summary;
-    const bits = [`${s.titles} new title${s.titles === 1 ? '' : 's'}`, `${s.removed} removed`];
+    const bits = [`${s.titles} new title${s.titles === 1 ? '' : 's'}`, `${s.missing} marked missing`];
     if (s.skipped) bits.push(`${s.skipped} still writing`);
     toast(`Scan done: ${bits.join(', ')}.`);
     categories = null;

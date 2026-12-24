@@ -103,3 +103,34 @@ export function requireAuth(req, res, next) {
   req.sessionToken = row.token;
   next();
 }
+
+/**
+ * Auth for the metadata-manipulation routes: a session cookie works as usual,
+ * and when an API key is configured (`SHELFREADER_API_KEY`) the `X-API-KEY`
+ * header (or `Authorization: Bearer <key>`) is accepted too — so scripts can
+ * fix metadata without a browser session. API-key callers get a placeholder
+ * user; these routes never touch per-user data (progress/marks stay
+ * session-only).
+ */
+export function requireMetaAuth(req, res, next) {
+  const key = config.apiKey;
+  if (key) {
+    const headerKey = req.headers['x-api-key'];
+    const bearer = /^Bearer\s+(\S+)/i.exec(req.headers.authorization || '');
+    const candidate =
+      typeof headerKey === 'string' && headerKey ? headerKey : bearer ? bearer[1] : null;
+    if (candidate && safeEquals(candidate, key)) {
+      req.user = { id: null, username: 'api' };
+      req.viaApiKey = true;
+      return next();
+    }
+  }
+  return requireAuth(req, res, next);
+}
+
+function safeEquals(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}

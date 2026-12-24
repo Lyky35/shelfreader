@@ -33,8 +33,8 @@ const delayMs =
               `${ev.subcat ? ` [${ev.subcat}]` : ''}`
           );
           break;
-        case 'removed':
-          log('scan', `removed  ${ev.title} — no longer on disk`);
+        case 'missing':
+          log('scan', `marked missing  ${ev.title} — file not on disk (row kept, shelf hides it)`);
           break;
         case 'skipped':
           log(
@@ -53,10 +53,10 @@ const delayMs =
         case 'gone':
           log('scan', `dropped  "${ev.title}" (${ev.category}) — no longer readable as a title`);
           break;
-        case 'deferred-removals':
+        case 'deferred-missing':
           log(
             'scan',
-            `not removing ${ev.count} title(s) from ${ev.category} — ` +
+            `not marking ${ev.count} title(s) from ${ev.category} as missing — ` +
               `library changed ${Math.round(ev.ageMs / 1000)}s ago`
           );
           break;
@@ -68,7 +68,7 @@ const delayMs =
           log(
             'scan',
             `finished — ${ev.summary.titles} new title(s), ${ev.summary.chapters} new chapter(s), ` +
-              `${ev.summary.removed} removed`
+              `${ev.summary.missing} marked missing (rows kept)`
           );
           break;
       }

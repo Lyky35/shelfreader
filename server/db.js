@@ -295,6 +295,17 @@ if (!titleCols.includes('meta_score')) {
 if (!titleCols.includes('meta_tried_at')) {
   db.exec('ALTER TABLE titles ADD COLUMN meta_tried_at INTEGER');
 }
+if (!titleCols.includes('meta_manual_at')) {
+  // Set when metadata was edited by hand (PUT /api/title/:id/metadata).
+  // Automatic chains skip locked titles until they are unlocked again.
+  db.exec('ALTER TABLE titles ADD COLUMN meta_manual_at INTEGER');
+}
+if (!titleCols.includes('missing_at')) {
+  // Set when a title's file is not on disk. Rows are never deleted (no-delete
+  // rule): the shelf hides missing titles, and a file that comes back clears
+  // the mark with all progress, marks and metadata intact.
+  db.exec('ALTER TABLE titles ADD COLUMN missing_at INTEGER');
+}
 const progressCols = db.prepare('PRAGMA table_info(progress)').all().map((c) => c.name);
 if (!progressCols.includes('chapters_read')) {
   db.exec('ALTER TABLE progress ADD COLUMN chapters_read TEXT');
