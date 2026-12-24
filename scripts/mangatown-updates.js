@@ -672,7 +672,12 @@ async function cmdDownload() {
       e.status === 'ok' &&
       e.newChapters?.length &&
       (e.matchVia === 'token' || (e.matchScore ?? 0) < 1);
-    entries = Object.entries(state).filter(([, e]) => !reviewable(e));
+    // Eligibility first, hold second: !reviewable alone also admits
+    // notfound/gone/licensed/error entries, which carry no newChapters and
+    // crash the download loop (regression from 3c7c64c, hit 2026-12-24).
+    entries = Object.entries(state).filter(
+      ([, e]) => e.status === 'ok' && e.newChapters?.length && !reviewable(e)
+    );
     const vals = Object.values(state).filter(
       (e) => e.status === 'ok' && e.newChapters?.length
     );
@@ -718,6 +723,11 @@ async function cmdDownload() {
 
   let downloaded = 0;
   for (const [title, entry] of entries) {
+    // Belt-and-suspenders: never let one malformed state entry kill the pass.
+    if (!entry || !Array.isArray(entry.newChapters)) {
+      console.log(`– ${title}: no chapter list in state, skipping`);
+      continue;
+    }
     const row = db.prepare(`SELECT id, title, path FROM titles WHERE title = ?`).get(title);
     if (!row) continue;
     const destDir = path.join(libraryDir, row.path);
