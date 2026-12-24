@@ -15,7 +15,7 @@ import { q } from './db.js';
  *   books (Books category, or book formats elsewhere) -> Open Library -> Wikipedia
  *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
  *                                       -> Open Library -> MangaDex -> AniList
- *   magazines (Mags category)        -> Wikipedia -> Open Library
+ *   magazines (Mags category)        -> Wikipedia
  *   manga (Manga category)           -> AniList -> MangaDex
  *   unclassified folders             -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
@@ -448,7 +448,10 @@ async function downloadCover(titleId, coverUrl) {
  */
 function sourcesFor(t) {
   if (t.category === 'Mags') {
-    return [searchWikipedia, searchOpenLibrary];
+    // Magazines live on Wikipedia. Open Library is not in the chain: it has
+    // plenty of books whose titles start with a magazine's name (or with a
+    // pack folder's name), and a wrong synopsis is worse than none.
+    return [searchWikipedia];
   }
   if (t.category === 'Manga') {
     // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. The chain
@@ -512,14 +515,16 @@ export async function fetchMetadata(titleId) {
     if (candidates[0]?.description) break; // have a synopsis — stop here
   }
   if (!candidates.length) {
-    // The manga chain stops at the manga databases, so a Manga title neither
-    // AniList nor MangaDex knows has no trusted source left. If an earlier
-    // fetch stored book/encyclopedia metadata for it, that is wrong metadata:
-    // clear it (and record the try) instead of keeping a synopsis about
-    // something else on display. Metadata that came from a manga database,
-    // and every non-Manga title, keeps what it has — nothing is lost here.
-    const fromMangaDb = /^(anilist|mangadex)/.test(String(t.meta_source || ''));
-    if (t.category === 'Manga' && !fromMangaDb && t.description) {
+    // Nothing matched. If the stored metadata came from a source the title's
+    // current chain no longer queries — a book-source synopsis on a manga or
+    // magazine, left over from before those chains dropped Open Library — it
+    // is stale by construction: clear it (and record the try) instead of
+    // keeping a synopsis about something else on display. Metadata from a
+    // source still in the chain is kept, including during an outage of that
+    // source, so nothing is lost here.
+    const chain = sourcesFor(t).map((f) => f.name.replace(/^search/, '').toLowerCase());
+    const stored = String(t.meta_source || '');
+    if (t.description && stored && !stored.split('+').some((s) => chain.includes(s))) {
       q.run(
         'UPDATE titles SET description=NULL, meta_source=NULL, meta_ref=NULL, meta_fetched_at=NULL, genres=NULL, meta_tried_at=? WHERE id=?',
         Date.now(),

@@ -619,17 +619,19 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
 //
 // { force: true } re-runs the match for titles that already have metadata —
 // the repair path for entries the old format-first routing sent to the book
-// databases; { category } narrows it (e.g. 'Manga'). Forced re-fetches
-// overwrite what is stored: a manga-database match replaces a book-source
-// one, and a manga neither database knows loses its wrong description.
+// databases; { category } or { categories } narrows it (e.g. ['Manga','Mags']).
+// Forced re-fetches overwrite what is stored: a chain match replaces a
+// book-source one, and a title the chain does not know loses its stale
+// description (see fetchMetadata's clear rule).
 const META_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
-  const { force, category } = req.body || {};
+  const { force, category, categories } = req.body || {};
+  const cats = Array.isArray(categories) ? categories.filter(Boolean) : category ? [category] : null;
   let targets;
   if (force) {
     targets = q.all(
-      `SELECT id FROM titles${category ? ' WHERE category = ?' : ''} ORDER BY category, title`,
-      category ? [category] : []
+      `SELECT id FROM titles${cats ? ` WHERE category IN (${cats.map(() => '?').join(', ')})` : ''} ORDER BY category, title`,
+      cats || []
     );
   } else {
     targets = q.all(

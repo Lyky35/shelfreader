@@ -395,7 +395,7 @@ async function renderLibrary(params) {
       <button class="btn" data-fetchall
         title="Download descriptions, covers, genres and manga ratings (AniList / MangaDex) for titles missing them">&#x2b07; Metadata</button>
       <button class="btn ghost" data-refetchmanga
-        title="Re-run matching for every manga title, replacing descriptions that came from book or encyclopedia sources">&#x21bb; Re-fetch manga</button>
+        title="Re-run matching for every manga and magazine title, replacing descriptions that came from book or encyclopedia sources">&#x21bb; Re-fetch manga &amp; mags</button>
     </div>
     <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>
     <div class="load-more" data-more hidden><button class="btn" data-morebtn>Load more</button></div>`;
@@ -642,8 +642,8 @@ async function renderLibrary(params) {
   };
   fetchAllBtn.onclick = () => startMetaJob(fetchAllBtn, '⬇ Metadata', undefined);
   refetchMangaBtn.onclick = () => {
-    if (!confirm('Re-run metadata matching for every manga title?\n\nDescriptions that came from book or encyclopedia sources will be replaced by manga-database matches; manga neither AniList nor MangaDex knows will lose their wrong description.')) return;
-    startMetaJob(refetchMangaBtn, '⟳ Re-fetch manga', { force: true, category: 'Manga' });
+    if (!confirm('Re-run metadata matching for every manga and magazine title?\n\nDescriptions that came from book or encyclopedia sources will be replaced by the matches the current chains trust; titles those chains do not know will lose their wrong description.')) return;
+    startMetaJob(refetchMangaBtn, '⟳ Re-fetch manga & mags', { force: true, categories: ['Manga', 'Mags'] });
   };
 
   renderTabs();
