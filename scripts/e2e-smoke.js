@@ -524,6 +524,10 @@ async function main() {
     // dashboard re-renders with the marks in place
     await cdp.eval(`location.hash = '#/library'`);
     await cdp.waitFor(`document.querySelector('[data-genre]') !== null`, { desc: 'library view' });
+    await cdp.waitFor(
+      `document.querySelector('[data-refetchmanga]') !== null`,
+      { desc: 'manga re-fetch button in the library toolbar' }
+    );
     // Favorites / Read later live inside the genres dropdown now
     await cdp.waitFor(
       `(() => { const vs = [...document.querySelector('[data-genre]').options].map((o) => o.value); return vs.includes('mark:favorite') && vs.includes('mark:later'); })()`,

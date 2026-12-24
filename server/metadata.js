@@ -16,12 +16,17 @@ import { q } from './db.js';
  *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
  *                                       -> Open Library -> MangaDex -> AniList
  *   magazines (Mags category)        -> Wikipedia -> Open Library
- *   manga (Manga category, and anything else) -> AniList -> MangaDex -> Wikipedia
+ *   manga (Manga category)           -> AniList -> MangaDex
+ *   unclassified folders             -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
  *
- * Wikipedia (search + REST summary) is the universal fallback: for any real
- * subject — book, comic series, character — it has a short description, so
- * titles the book/comic databases don't know still get a synopsis.
+ * Wikipedia (search + REST summary) is the universal fallback for books,
+ * comics and magazines: for any real subject it has a short description. It
+ * is deliberately NOT in the Manga chain, and neither is Open Library: both
+ * carry unrelated subjects whose titles collide with manga ("Superior" the
+ * book, "Demon" the concept, cities, bands), and a wrong synopsis is worse
+ * than none. A manga AniList and MangaDex don't know stays without metadata
+ * until one of them gains the entry.
  */
 
 const UA =
@@ -55,8 +60,11 @@ function matchScore(query, candidate) {
   if (b.includes(a)) return 1;
   // The query carries words the database drops — "Black and White — Tough Love
   // at the Office" is filed as just "Tough Love at the Office". A candidate that
-  // is the core of the query is the same work, at the weakest tier.
-  if (a.includes(b) && b.length >= 4) return 1;
+  // is the core of the query is the same work, at the weakest tier. The core has
+  // to be substantial: two words at least and a real chunk of the query. A lone
+  // generic word ("Demon" inside "Tales of Demons and Gods") is a topic, not a
+  // title, and must never match.
+  if (a.includes(b) && b.split(' ').length >= 2 && b.length >= 10) return 1;
   return 0;
 }
 
@@ -434,15 +442,21 @@ async function downloadCover(titleId, coverUrl) {
  * titles in an unclassified folder are treated as books. The Comics category
  * prefers comic-specific sources (manga-flavoured CBZs still fall through to
  * MangaDex / AniList at the end); magazines live on Wikipedia and Open
- * Library. Wikipedia is always in the chain as the universal fallback.
+ * Library. Wikipedia is the universal fallback everywhere except Manga — see
+ * the chain comment at the top of the file for why the manga chain stops at
+ * the manga databases.
  */
 function sourcesFor(t) {
   if (t.category === 'Mags') {
     return [searchWikipedia, searchOpenLibrary];
   }
   if (t.category === 'Manga') {
-    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump.
-    return [searchAnilist, searchMangaDex, searchWikipedia, searchOpenLibrary];
+    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. The chain
+    // stops at the manga databases on purpose: Open Library and Wikipedia both
+    // carry unrelated subjects whose titles collide with manga, and for the
+    // ones AniList and MangaDex don't know there is no source left that can be
+    // trusted — no description beats a wrong one.
+    return [searchAnilist, searchMangaDex];
   }
   if (t.category === 'Comics') {
     const comicFirst = [];
@@ -498,6 +512,21 @@ export async function fetchMetadata(titleId) {
     if (candidates[0]?.description) break; // have a synopsis — stop here
   }
   if (!candidates.length) {
+    // The manga chain stops at the manga databases, so a Manga title neither
+    // AniList nor MangaDex knows has no trusted source left. If an earlier
+    // fetch stored book/encyclopedia metadata for it, that is wrong metadata:
+    // clear it (and record the try) instead of keeping a synopsis about
+    // something else on display. Metadata that came from a manga database,
+    // and every non-Manga title, keeps what it has — nothing is lost here.
+    const fromMangaDb = /^(anilist|mangadex)/.test(String(t.meta_source || ''));
+    if (t.category === 'Manga' && !fromMangaDb && t.description) {
+      q.run(
+        'UPDATE titles SET description=NULL, meta_source=NULL, meta_ref=NULL, meta_fetched_at=NULL, genres=NULL, meta_tried_at=? WHERE id=?',
+        Date.now(),
+        t.id
+      );
+      return null;
+    }
     // Nothing matched. If the title still has no synopsis, record that we
     // looked, so a bulk re-fetch skips it until the retry window lapses
     // instead of re-querying the same dead ends on every click.

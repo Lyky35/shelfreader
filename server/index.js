@@ -616,16 +616,31 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
 // META_RETRY_AFTER_MS has passed, so pressing the button again does not
 // re-query the thousands of dead ends (single-issue comic dumps, obscure
 // one-shots) that will never match. Fetching a single title is unaffected.
+//
+// { force: true } re-runs the match for titles that already have metadata —
+// the repair path for entries the old format-first routing sent to the book
+// databases; { category } narrows it (e.g. 'Manga'). Forced re-fetches
+// overwrite what is stored: a manga-database match replaces a book-source
+// one, and a manga neither database knows loses its wrong description.
 const META_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
-  const targets = q.all(
-    `SELECT id FROM titles
-      WHERE (description IS NULL OR description = ''
-             OR (category = 'Manga' AND meta_score IS NULL))
-        AND (meta_tried_at IS NULL OR meta_tried_at < ?)
-      ORDER BY category, title`,
-    Date.now() - META_RETRY_AFTER_MS
-  );
+  const { force, category } = req.body || {};
+  let targets;
+  if (force) {
+    targets = q.all(
+      `SELECT id FROM titles${category ? ' WHERE category = ?' : ''} ORDER BY category, title`,
+      category ? [category] : []
+    );
+  } else {
+    targets = q.all(
+      `SELECT id FROM titles
+        WHERE (description IS NULL OR description = ''
+               OR (category = 'Manga' AND meta_score IS NULL))
+          AND (meta_tried_at IS NULL OR meta_tried_at < ?)
+        ORDER BY category, title`,
+      Date.now() - META_RETRY_AFTER_MS
+    );
+  }
   resetMetaJob();
   const started = enqueueMetadata(
     targets.map((t) => t.id),

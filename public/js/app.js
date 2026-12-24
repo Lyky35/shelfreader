@@ -393,7 +393,9 @@ async function renderLibrary(params) {
       </select>
       <input type="text" placeholder="Search titles&hellip;" data-search>
       <button class="btn" data-fetchall
-        title="Download descriptions, covers, genres and manga ratings (AniList / MangaDex / Open Library) for titles missing them">&#x2b07; Metadata</button>
+        title="Download descriptions, covers, genres and manga ratings (AniList / MangaDex) for titles missing them">&#x2b07; Metadata</button>
+      <button class="btn ghost" data-refetchmanga
+        title="Re-run matching for every manga title, replacing descriptions that came from book or encyclopedia sources">&#x21bb; Re-fetch manga</button>
     </div>
     <div class="card-grid" data-grid><div class="loading">Loading&hellip;</div></div>
     <div class="load-more" data-more hidden><button class="btn" data-morebtn>Load more</button></div>`;
@@ -408,6 +410,7 @@ async function renderLibrary(params) {
   const moreEl = view.querySelector('[data-more]');
   const moreBtn = view.querySelector('[data-morebtn]');
   const fetchAllBtn = view.querySelector('[data-fetchall]');
+  const refetchMangaBtn = view.querySelector('[data-refetchmanga]');
 
   statusEl.value = libState.status;
   sortEl.value = libState.sort;
@@ -585,51 +588,62 @@ async function renderLibrary(params) {
   }, 300);
   searchEl.oninput = debouncedSearch;
 
-  // bulk metadata fetch: starts a background job on the server, then polls
+  // bulk metadata fetch: starts a background job on the server, then polls.
+  // The "Re-fetch manga" repair button shares the same job and polling — it
+  // just sends { force, category } so titles that already have metadata are
+  // re-matched too.
   let metaPoll = null;
   const stopPolling = () => {
     if (metaPoll) clearInterval(metaPoll);
     metaPoll = null;
   };
-  const pollMeta = () => {
+  const pollMeta = (btn, idleLabel) => {
     stopPolling();
     metaPoll = setInterval(async () => {
-      if (!document.contains(fetchAllBtn)) return stopPolling(); // user left the page
+      if (!document.contains(btn)) return stopPolling(); // user left the page
       let s;
       try {
         s = await api('/api/metadata/status');
       } catch {
         return; // keep polling
       }
-      fetchAllBtn.textContent = s.total ? `⬇ ${s.done}/${s.total}` : '⬇ …';
+      btn.textContent = s.total ? `⬇ ${s.done}/${s.total}` : '⬇ …';
       if (!s.running) {
         stopPolling();
-        if (!s.total) toast('All metadata is up to date.');
+        if (!s.total) toast(idleLabel === '⬇ Metadata' ? 'All metadata is up to date.' : 'Nothing to re-fetch.');
         else {
           const notFound = (s.noMatch?.length || 0) + (s.failed?.length || 0);
           toast(`Metadata: ${s.updated} updated, ${notFound} not found.`);
         }
-        fetchAllBtn.textContent = '⬇ Metadata';
+        btn.textContent = idleLabel;
+        btn.disabled = false;
         fetchAllBtn.disabled = false;
+        refetchMangaBtn.disabled = false;
         loadGrid();
       }
     }, 1500);
   };
-  fetchAllBtn.onclick = async () => {
-    fetchAllBtn.disabled = true;
+  const startMetaJob = async (btn, idleLabel, body) => {
+    if (metaPoll) return toast('A metadata job is already running.');
+    btn.disabled = true;
     try {
-      const res = await api('/api/metadata/fetch-all', { method: 'POST' });
+      const res = await api('/api/metadata/fetch-all', { method: 'POST', body });
       if (!res.started && !res.running) {
-        toast('No titles need metadata.');
-        fetchAllBtn.disabled = false;
+        toast(body ? 'No manga titles to re-fetch.' : 'No titles need metadata.');
+        btn.disabled = false;
         return;
       }
-      fetchAllBtn.textContent = '⬇ …';
-      pollMeta();
+      btn.textContent = '⬇ …';
+      pollMeta(btn, idleLabel);
     } catch (err) {
       toast(err.message);
-      fetchAllBtn.disabled = false;
+      btn.disabled = false;
     }
+  };
+  fetchAllBtn.onclick = () => startMetaJob(fetchAllBtn, '⬇ Metadata', undefined);
+  refetchMangaBtn.onclick = () => {
+    if (!confirm('Re-run metadata matching for every manga title?\n\nDescriptions that came from book or encyclopedia sources will be replaced by manga-database matches; manga neither AniList nor MangaDex knows will lose their wrong description.')) return;
+    startMetaJob(refetchMangaBtn, '⟳ Re-fetch manga', { force: true, category: 'Manga' });
   };
 
   renderTabs();
