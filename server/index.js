@@ -25,6 +25,7 @@ import {
   clearSessionCookie,
   requireAuth,
 } from './auth.js';
+import { chainSourcesFor } from './metadata.js';
 
 // fs.promises (the scan's parallel folder/archive I/O) runs on libuv's thread
 // pool, which defaults to 4 threads. Widen it so SCAN_CONCURRENCY above 4
@@ -620,34 +621,47 @@ app.post('/api/title/:id/metadata', requireAuth, async (req, res) => {
 // { force: true } re-runs the match for titles that already have metadata —
 // the repair path for entries the old format-first routing sent to the book
 // databases; { category } or { categories } narrows it (e.g. ['Manga','Mags']).
-// Forced re-fetches overwrite what is stored: a chain match replaces a
-// book-source one, and a title the chain does not know loses its stale
-// description (see fetchMetadata's clear rule).
+// Without force, titles whose stored metadata came from a source the
+// category's current chain no longer queries are queued as well, so the
+// ordinary button self-heals wrong-source entries. Forced re-fetches overwrite
+// what is stored: a chain match replaces a book-source one, a title the chain
+// does not know loses its stale description (see fetchMetadata's clear rule),
+// and a match from a different source refreshes its downloaded cover.
 const META_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
   const { force, category, categories } = req.body || {};
   const cats = Array.isArray(categories) ? categories.filter(Boolean) : category ? [category] : null;
-  let targets;
+  let ids;
   if (force) {
-    targets = q.all(
+    ids = q.all(
       `SELECT id FROM titles${cats ? ` WHERE category IN (${cats.map(() => '?').join(', ')})` : ''} ORDER BY category, title`,
       cats || []
-    );
+    ).map((r) => r.id);
   } else {
-    targets = q.all(
-      `SELECT id FROM titles
-        WHERE (description IS NULL OR description = ''
-               OR (category = 'Manga' AND meta_score IS NULL))
-          AND (meta_tried_at IS NULL OR meta_tried_at < ?)
-        ORDER BY category, title`,
-      Date.now() - META_RETRY_AFTER_MS
+    ids = new Set(
+      q.all(
+        `SELECT id FROM titles
+          WHERE (description IS NULL OR description = ''
+                 OR (category = 'Manga' AND meta_score IS NULL))
+            AND (meta_tried_at IS NULL OR meta_tried_at < ?)`,
+        Date.now() - META_RETRY_AFTER_MS
+      ).map((r) => r.id)
     );
+    // Stored metadata whose source the category's current chain no longer
+    // queries is stale by construction — a book synopsis on a manga or
+    // magazine, left over from earlier routing. Queue those too, so the
+    // ordinary button repairs wrong-source entries, descriptions included,
+    // without needing a forced run.
+    for (const r of q.all(
+      'SELECT id, category, meta_source FROM titles WHERE meta_source IS NOT NULL AND description IS NOT NULL AND description != \'\''
+    )) {
+      const chain = chainSourcesFor(r.category, null);
+      if (!r.meta_source.split('+').some((s) => chain.includes(s))) ids.add(r.id);
+    }
+    ids = [...ids];
   }
   resetMetaJob();
-  const started = enqueueMetadata(
-    targets.map((t) => t.id),
-    { job: true }
-  );
+  const started = enqueueMetadata(ids, { job: true });
   res.json({ started, running: metadataStatus().running });
 });
 

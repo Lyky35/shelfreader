@@ -16,17 +16,18 @@ import { q } from './db.js';
  *   comics (Comics category)         -> ComicVine (optional key) -> Wikipedia
  *                                       -> Open Library -> MangaDex -> AniList
  *   magazines (Mags category)        -> Wikipedia
- *   manga (Manga category)           -> AniList -> MangaDex
+ *   manga (Manga category)           -> AniList -> MangaDex -> Wikipedia*
  *   unclassified folders             -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
  *
  * Wikipedia (search + REST summary) is the universal fallback for books,
- * comics and magazines: for any real subject it has a short description. It
- * is deliberately NOT in the Manga chain, and neither is Open Library: both
- * carry unrelated subjects whose titles collide with manga ("Superior" the
- * book, "Demon" the concept, cities, bands), and a wrong synopsis is worse
- * than none. A manga AniList and MangaDex don't know stays without metadata
- * until one of them gains the entry.
+ * comics and magazines. In the Manga chain it only counts when the article
+ * really reads like the work (score >= 2 and the summary mentions manga /
+ * manhwa / webtoon / anime / …): unrelated subjects whose titles collide with
+ * manga ("Superior" the book, "Demon" the concept, cities, bands) are exactly
+ * the wrong-metadata failure this prevents. Open Library is never in the
+ * Manga chain at all — a wrong synopsis is worse than none, so a manga none
+ * of those sources can vouch for stays without metadata.
  */
 
 const UA =
@@ -50,6 +51,9 @@ function normalizeTitle(s) {
 /** Strip a leading "the " so "The Hobbit" matches "hobbit"-style queries. */
 const stripThe = (s) => s.replace(/^the +/, '');
 
+/** Stop words ignored when comparing a query's content words to a candidate's. */
+const STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'and', 'for', 'with']);
+
 /** 3 = exact, 2 = starts with, 1 = contains, 0 = unrelated. */
 function matchScore(query, candidate) {
   const a = stripThe(normalizeTitle(query));
@@ -65,6 +69,14 @@ function matchScore(query, candidate) {
   // generic word ("Demon" inside "Tales of Demons and Gods") is a topic, not a
   // title, and must never match.
   if (a.includes(b) && b.split(' ').length >= 2 && b.length >= 10) return 1;
+  // Content-word set equality, stop words and order aside: "Girl the Wild's"
+  // against "Girl of the Wild's" is the same work filed slightly differently.
+  // The search APIs already do the fuzzy part; this keeps our scorer from
+  // throwing away their hits over a dropped or added stop word. Two different
+  // works sharing every content word are rare, hence the weakest tier.
+  const qa = a.split(' ').filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+  const qb = b.split(' ').filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+  if (qa.length && qa.every((w) => qb.includes(w)) && qb.every((w) => qa.includes(w))) return 1;
   return 0;
 }
 
@@ -391,16 +403,32 @@ async function searchWikipedia(query) {
   };
 }
 
+/**
+ * Wikipedia for Manga: the article must score >= 2 (exact or starts-with) and
+ * its summary has to read like the work — mention manga, manhwa, manhua,
+ * webtoon, comic, anime, graphic novel… A title-matching article about
+ * something else (a city, a band, a concept) is exactly the wrong-metadata
+ * failure this prevents.
+ */
+async function searchWikipediaManga(query) {
+  const r = await searchWikipedia(query);
+  if (!r || r.score < 2) return null;
+  if (!/\b(manga|manhwa|manhua|webtoon|web ?comic|comic|anime|graphic novel|light novel)\b/i.test(r.description || '')) return null;
+  return r;
+}
+
 // ---------------------------------------------------------------- covers
 
 const COVER_EXTS = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
 
 /**
  * Download a cover into DATA_DIR/covers/ (the library mount is read-only).
- * Replaces any previous downloaded cover for the same title. Returns the
+ * Replaces any previous downloaded cover for the same title. The spec records
+ * which match put the image there (src/ref), so a later match from a
+ * different source replaces an outdated or wrong picture. Returns the
  * cover-spec JSON string, or null on failure.
  */
-async function downloadCover(titleId, coverUrl) {
+async function downloadCover(titleId, coverUrl, src, ref) {
   let res;
   try {
     res = await fetch(coverUrl, {
@@ -430,7 +458,7 @@ async function downloadCover(titleId, coverUrl) {
   }
   const file = `title-${titleId}${ext}`;
   fs.writeFileSync(path.join(dir, file), buf);
-  return JSON.stringify({ data: `covers/${file}` });
+  return JSON.stringify({ data: `covers/${file}`, src, ref });
 }
 
 // ---------------------------------------------------------------- public API
@@ -454,12 +482,12 @@ function sourcesFor(t) {
     return [searchWikipedia];
   }
   if (t.category === 'Manga') {
-    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. The chain
-    // stops at the manga databases on purpose: Open Library and Wikipedia both
-    // carry unrelated subjects whose titles collide with manga, and for the
-    // ones AniList and MangaDex don't know there is no source left that can be
-    // trusted — no description beats a wrong one.
-    return [searchAnilist, searchMangaDex];
+    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. Wikipedia
+    // only joins when its article reads like the work (see searchWikipedia-
+    // Manga); Open Library never joins: a book titled like a manga is far
+    // more often an unrelated book than the print edition, and no description
+    // beats a wrong one.
+    return [searchAnilist, searchMangaDex, searchWikipediaManga];
   }
   if (t.category === 'Comics') {
     const comicFirst = [];
@@ -470,6 +498,21 @@ function sourcesFor(t) {
     return [searchOpenLibrary, searchWikipedia];
   }
   return [searchAnilist, searchMangaDex, searchWikipedia, searchOpenLibrary];
+}
+
+/** The source ids the current chain queries for a category/kind — used to
+ *  decide whether stored metadata is stale, i.e. its source is no longer
+ *  asked for by that category's chain. */
+const CHAIN_IDS = new Map([
+  [searchAnilist, 'anilist'],
+  [searchMangaDex, 'mangadex'],
+  [searchWikipedia, 'wikipedia'],
+  [searchWikipediaManga, 'wikipedia'],
+  [searchOpenLibrary, 'openlibrary'],
+  [searchComicVine, 'comicvine'],
+]);
+export function chainSourcesFor(category, kind) {
+  return sourcesFor({ category, kind }).map((f) => CHAIN_IDS.get(f));
 }
 
 /**
@@ -500,6 +543,7 @@ export async function fetchMetadata(titleId) {
   }
 
   const candidates = [];
+  let sourceErr = false;
   for (const search of sourcesFor(t)) {
     let found = null;
     for (const query of queries) {
@@ -507,6 +551,7 @@ export async function fetchMetadata(titleId) {
         found = await search(query);
       } catch (err) {
         // source unreachable or erroring — fall through to the next one
+        sourceErr = true;
         console.warn(`metadata: ${search.name} failed for "${query}": ${err.message}`);
       }
       if (found) break;
@@ -534,17 +579,25 @@ export async function fetchMetadata(titleId) {
     }
     // Nothing matched. If the title still has no synopsis, record that we
     // looked, so a bulk re-fetch skips it until the retry window lapses
-    // instead of re-querying the same dead ends on every click.
-    if (!t.description) q.run('UPDATE titles SET meta_tried_at=? WHERE id=?', Date.now(), t.id);
+    // instead of re-querying the same dead ends on every click. A chain that
+    // only ever errored (a source blocking us) has looked at nothing: the
+    // title stays untried so the next run retries it.
+    if (!t.description && !sourceErr) q.run('UPDATE titles SET meta_tried_at=? WHERE id=?', Date.now(), t.id);
     return null;
   }
 
   let { description, coverUrl, source } = candidates[0];
+  let coverSrc = candidates[0].source;
+  let coverRef = candidates[0].ref;
   if (!description) {
     const filler = candidates.find((c) => c.description && c.score >= 2);
     if (filler) {
       description = filler.description;
-      coverUrl = coverUrl || filler.coverUrl;
+      if (!coverUrl) {
+        coverUrl = filler.coverUrl;
+        coverSrc = filler.source;
+        coverRef = filler.ref;
+      }
       source = `${candidates[0].source}+${filler.source}`;
     }
   }
@@ -578,10 +631,26 @@ export async function fetchMetadata(titleId) {
     t.id
   );
 
+  // Covers: library-file covers (scanned images, or a cover inside a CBZ) are
+  // the shelf's own and are never replaced. Downloaded covers record which
+  // match put them there; a match from a different source/ref replaces the
+  // image, and specs from before source tracking — exactly the wrong or
+  // outdated pictures this refresh is for — are replaced too. A match from the
+  // same source+ref keeps the existing file instead of re-downloading it.
   let coverSpec = t.cover;
-  if (!coverSpec && coverUrl) {
-    coverSpec = await downloadCover(t.id, coverUrl);
-    if (coverSpec) q.run('UPDATE titles SET cover=? WHERE id=?', coverSpec, t.id);
+  let cur = null;
+  try {
+    cur = coverSpec ? JSON.parse(coverSpec) : null;
+  } catch {
+    cur = null;
+  }
+  const libraryCover = !!(cur && (cur.file || cur.zip));
+  if (coverUrl && !libraryCover && (!cur || cur.src !== coverSrc || cur.ref !== coverRef)) {
+    const fresh = await downloadCover(t.id, coverUrl, coverSrc, coverRef);
+    if (fresh) {
+      coverSpec = fresh;
+      q.run('UPDATE titles SET cover=? WHERE id=?', fresh, t.id);
+    }
   }
 
   return {
