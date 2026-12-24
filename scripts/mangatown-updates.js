@@ -84,7 +84,15 @@ async function gate() {
   lastRequest = Date.now();
 }
 async function get(url, opts = {}) {
-  const { referer = BASE + '/', retries = 1, headers: extraHeaders, ...rest } = opts;
+  const { referer = BASE + '/', retries: retriesLeft = 1, headers: extraHeaders, ...rest } = opts;
+  // `retries` must be mutable — the backoff paths below decrement it.
+  // Destructuring it straight into a const made every 429/502/503 (and every
+  // network-error retry) throw "Assignment to constant variable": the retry
+  // layer never ran, and each rate-limit hit became a bogus chapter failure
+  // with a 6h cooldown (23 in the driver log before this fix — Acid Town,
+  // Almark, Akane-banashi, 365 Days #71, …). fanfox-top.js is unaffected
+  // (its loop decrements a separate `let attempt`).
+  let retries = retriesLeft;
   for (;;) {
     await gate();
     let res;
@@ -421,14 +429,16 @@ async function cmdCheck() {
   let done = 0;
   let fresh = 0; // titles actually (re)checked this run — what --limit budgets
   const stats = { ok: 0, updates: 0, licensed: 0, notfound: 0, error: 0, skipped: 0 };
-  const NOTFOUND_RETRY_MS = 30 * 24 * 60 * 60 * 1000; // series get added; re-check monthly
+  const RESOLVE_RETRY_MS = 30 * 24 * 60 * 60 * 1000; // series get added/removed; re-check monthly
   for (const row of rows) {
     if (limit && fresh >= limit) break;
     const prev = state[row.title];
-    const notfoundStale =
-      prev?.status === 'notfound' &&
-      (!prev.checkedAt || Date.now() - prev.checkedAt > NOTFOUND_RETRY_MS);
-    if (prev && !force && prev.status && prev.status !== 'error' && !notfoundStale) {
+    // notfound and gone titles may come back (re-added series, licensing);
+    // re-check them on the same monthly window instead of skipping forever.
+    const recheckStale =
+      (prev?.status === 'notfound' || prev?.status === 'gone') &&
+      (!prev.checkedAt || Date.now() - prev.checkedAt > RESOLVE_RETRY_MS);
+    if (prev && !force && prev.status && prev.status !== 'error' && !recheckStale) {
       stats.skipped++;
       // only surface cached titles that still have something new — a silent
       // skip for everything else keeps a 2,600-title run readable
@@ -650,17 +660,28 @@ async function cmdDownload() {
   }
   let entries;
   if (allNew) {
-    // Token matches are substring hits on a single word ("things" matched an
-    // unrelated title) — too weak to bulk-download. They stay in the report
-    // as a review queue; download them explicitly by title if the mapping
-    // checks out.
-    entries = Object.entries(state).filter(
-      ([, e]) => e.status === 'ok' && e.newChapters?.length && e.matchVia !== 'token'
+    // Two match classes are too weak to bulk-download and stay in the report
+    // as a review queue (download them explicitly by title if they check out):
+    // token matches — substring hits on a single word ("things" matched an
+    // unrelated title); fuzzy matches (score 0.5) — one distinctive word one
+    // edit away, which is right for romaji drift ("Me & Roboco" -> "Boku to
+    // Roboko") but also fires across different series ("Beauty and the Beast
+    // Girl" -> "Beauty and the Beasts" via beast/beasts; four Bungo Stray
+    // Dogs spin-offs -> one gaiden slug via bungo/bungou).
+    const reviewable = (e) =>
+      e.status === 'ok' &&
+      e.newChapters?.length &&
+      (e.matchVia === 'token' || (e.matchScore ?? 0) < 1);
+    entries = Object.entries(state).filter(([, e]) => !reviewable(e));
+    const vals = Object.values(state).filter(
+      (e) => e.status === 'ok' && e.newChapters?.length
     );
-    const held = Object.values(state).filter(
-      (e) => e.status === 'ok' && e.newChapters?.length && e.matchVia === 'token'
-    ).length;
-    if (held) console.log(`(held for review: ${held} token-matched title(s))`);
+    const heldToken = vals.filter((e) => e.matchVia === 'token').length;
+    const heldFuzzy = vals.filter((e) => e.matchVia !== 'token' && (e.matchScore ?? 0) < 1).length;
+    if (heldToken || heldFuzzy)
+      console.log(
+        `(held for review: ${heldToken} token-matched, ${heldFuzzy} fuzzy-matched title(s))`
+      );
   } else {
     // exact DB title; check it first if unknown
     const row = db.prepare(`SELECT id, title, path FROM titles WHERE title = ?`).get(titlesArg);
@@ -740,6 +761,28 @@ async function cmdDownload() {
         }
       } catch (err) {
         console.error(`  ✗ chapter ${n}: ${err.message}`);
+        // A chapter-page 404 can mean the whole series was removed: MangaTown
+        // takedowns 404 every URL under the slug (#DRCL, Aliens Area, Agravity
+        // Boys, Akane-banashi — probed 2026-12-24). Confirm once against the
+        // series page; if that is gone too, stop retrying the rest instead of
+        // burning the 5-round ladder per chapter on URLs that will not return.
+        if (/HTTP 404/.test(err.message)) {
+          try {
+            const sp = await get(`${BASE}/manga/${entry.slug}/`, { referer: `${BASE}/` });
+            if (!sp.ok) {
+              entry.status = 'gone';
+              entry.goneAt = Date.now();
+              saveState();
+              console.error(
+                `  ⊘ ${title}: series removed from MangaTown (series page HTTP ${sp.status}) —` +
+                  ` not retrying its remaining chapters`
+              );
+              break;
+            }
+          } catch {
+            // probe itself failed (network); fall through to the retry ladder
+          }
+        }
         const failed = (entry.failed ||= {});
         const rec = (failed[n] ||= { attempts: 0, nextRetryAt: 0 });
         rec.attempts++;
