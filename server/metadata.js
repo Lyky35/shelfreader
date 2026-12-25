@@ -17,7 +17,7 @@ import { q } from './db.js';
  *                                       -> Open Library -> MangaDex -> AniList
  *   magazines (Mags category)        -> Wikipedia
  *   manga (Manga category)           -> AniList -> MangaDex -> MangaTown
- *                                       -> Wikipedia*
+ *                                       -> MyAnimeList -> Fanfox -> Wikipedia*
  *   unclassified folders             -> AniList -> MangaDex -> Wikipedia
  *                                       -> Open Library
  *
@@ -32,10 +32,18 @@ import { q } from './db.js';
  * the download driver reads from) joins after the databases under the same
  * exact/starts-with rule: it carries full synopses and covers under the
  * titles the shelf files actually use, for works the databases don't know.
+ * MyAnimeList and Fanfox are later fallbacks with the same strict matching:
+ * MAL accepts manga formats only and Fanfox verifies its series page. Neither
+ * supplies a rating, so AniList remains the sole source of meta_score.
  */
 
 const UA =
   'Shelfreader/1.1 (self-hosted book/comic/manga reader; https://github.com/Lyky35/shelfreader)';
+// The website scrape sources are not APIs. A browser-like identity keeps
+// their search/series pages from being treated as bot traffic;
+// the JSON APIs below continue to identify Shelfreader itself.
+const BROWSER_UA =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const TIMEOUT = 15000;
 const BOOK_KINDS = new Set(['pdf', 'epub', 'txt']);
 
@@ -178,6 +186,47 @@ function stripHtml(s) {
     .trim();
 }
 
+/** Read one double-quoted HTML attribute and decode its entities. */
+function htmlAttr(attrs, name) {
+  const m = new RegExp(`(?:^|\\s)${name}="([^"]*)"`, 'i').exec(attrs);
+  return m ? stripHtml(m[1]) : '';
+}
+
+/** Read a meta tag's content by either its name or property attribute. */
+function metaContent(html, name) {
+  for (const m of html.matchAll(/<meta\b([^>]*)>/gi)) {
+    const attrs = m[1];
+    const key = htmlAttr(attrs, 'property') || htmlAttr(attrs, 'name');
+    if (key.toLowerCase() === name.toLowerCase()) return htmlAttr(attrs, 'content');
+  }
+  return '';
+}
+
+/** Small anchor parser for the HTML search/series pages used below. */
+function htmlAnchors(html) {
+  return [...html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)].map((m) => ({
+    attrs: m[1],
+    text: stripHtml(m[2]),
+    href: htmlAttr(m[1], 'href'),
+    title: htmlAttr(m[1], 'title'),
+    className: htmlAttr(m[1], 'class'),
+  }));
+}
+
+function isBotChallenge(html) {
+  // Fanfox/MAL pages can load Cloudflare's ordinary static scripts; only a
+  // challenge page is a reason to stop, not the mere presence of “cloudflare”.
+  return /just a moment|attention required|cf-challenge|cloudflare ray id|checking your browser/i.test(html);
+}
+
+function retryAfterMs(value) {
+  if (value == null || value.trim() === '') return NaN;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 30000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.min(Math.max(0, date - Date.now()), 30000) : NaN;
+}
+
 async function fetchJson(url, opts = {}, attempt = 0) {
   const res = await fetch(url, {
     ...opts,
@@ -195,22 +244,44 @@ async function fetchJson(url, opts = {}, attempt = 0) {
   return res.json();
 }
 
-/** Plain-HTML fetch with the same 429 patience as fetchJson (MangaTown). */
-async function fetchHtml(url, opts = {}, attempt = 0) {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': UA,
-      'Accept-Language': 'en-US,en;q=0.9',
-      ...(opts.referer ? { Referer: opts.referer } : {}),
-    },
-    signal: AbortSignal.timeout(TIMEOUT),
-  });
-  if (res.status === 429 && attempt < 1) {
-    await new Promise((r) => setTimeout(r, 2500));
-    return fetchHtml(url, opts, attempt + 1);
+/**
+ * Plain-HTML fetch with bounded backoff for throttling, server errors and
+ * transient network failures. `ua` lets the website scrapers use a browser
+ * identity while the rest of the app keeps its own identity. `source` applies
+ * the per-source gate to every attempt, including retries. Retry-After is
+ * honored when present; otherwise a small jitter avoids synchronized retries.
+ */
+async function fetchHtml(url, opts = {}) {
+  const { referer, ua = UA, retries = 1, source = null } = opts;
+  for (let attempt = 0; ; attempt++) {
+    if (source) await gate(source);
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: {
+          'User-Agent': ua,
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...(referer ? { Referer: referer } : {}),
+        },
+        signal: AbortSignal.timeout(TIMEOUT),
+      });
+    } catch (err) {
+      if (attempt >= retries) throw err;
+      const wait = Math.min(2500 * 2 ** attempt, 30000) + Math.random() * 500;
+      await new Promise((r) => setTimeout(r, wait));
+      continue;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+      const retryAfter = retryAfterMs(res.headers.get('retry-after'));
+      const wait = Number.isFinite(retryAfter)
+        ? retryAfter
+        : Math.min(2500 * 2 ** attempt, 30000) + Math.random() * 500;
+      await new Promise((r) => setTimeout(r, wait));
+      continue;
+    }
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return res.text();
   }
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  return res.text();
 }
 
 // ---------------------------------------------------------------- rate limits
@@ -227,19 +298,31 @@ const SOURCE_MIN_GAP_MS = {
   mangadex: 300,
   openlibrary: 200,
   mangatown: 2500, // a scrape site, not an API: mirror the download driver's pacing
+  myanimelist: 2500, // HTML scraping: stay well below its anonymous rate limit
+  fanfox: 2500,
   wikipedia: 1000, // their API throttles aggressive anonymous clients hard
   comicvine: 1100,
 };
 
-const buckets = new Map(); // source -> { last }
+const buckets = new Map(); // source -> { last, tail }
 
+/**
+ * Space calls per source, including calls from concurrent worker lanes. The
+ * promise tail serializes the wait/update section; a little jitter prevents
+ * clients from retrying or starting in lockstep.
+ */
 async function gate(source) {
   const gap = SOURCE_MIN_GAP_MS[source] ?? 250;
-  const b = buckets.get(source) || { last: 0 };
-  const wait = b.last + gap - Date.now();
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-  b.last = Date.now();
+  const b = buckets.get(source) || { last: 0, tail: Promise.resolve() };
+  const run = b.tail.then(async () => {
+    const jitter = Math.random() * Math.min(500, Math.max(100, gap * 0.2));
+    const wait = b.last + gap + jitter - Date.now();
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    b.last = Date.now();
+  });
+  b.tail = run.catch(() => {});
   buckets.set(source, b);
+  return run;
 }
 
 // ---------------------------------------------------------------- sources
@@ -333,9 +416,9 @@ async function searchMangaDex(query) {
 const MT_BASE = 'https://www.mangatown.com';
 
 async function searchMangaTown(query) {
-  await gate('mangatown');
   const html = await fetchHtml(
-    `${MT_BASE}/search?name=${encodeURIComponent(query)}&name_method=cw&advopts=1`
+    `${MT_BASE}/search?name=${encodeURIComponent(query)}&name_method=cw&advopts=1`,
+    { ua: BROWSER_UA, source: 'mangatown' }
   );
   const hits = [];
   for (const m of html.matchAll(
@@ -348,8 +431,11 @@ async function searchMangaTown(query) {
   const best = hits[0];
   if (!best || best.score < 2) return null;
 
-  await gate('mangatown');
-  const page = await fetchHtml(`${MT_BASE}/manga/${best.slug}/`, { referer: `${MT_BASE}/` });
+  const page = await fetchHtml(`${MT_BASE}/manga/${best.slug}/`, {
+    ua: BROWSER_UA,
+    referer: `${MT_BASE}/`,
+    source: 'mangatown',
+  });
   // An unknown slug redirects to /search; a real series page always carries
   // the chapter-list block (the download driver's isMangaPage signal).
   if (!page.includes('chapter_content')) return null;
@@ -376,6 +462,269 @@ async function searchMangaTown(query) {
     // fmcdn 403s cover requests without the site's Referer (verified: UA and
     // Accept are irrelevant, the Referer alone decides).
     coverReferer: `${MT_BASE}/`,
+  };
+}
+
+/**
+ * MyAnimeList (manga) — a fallback for works the other databases do not know.
+ * MAL's search results show the romanized title, while the English title is
+ * on the series page. Inspect the small result set and score every title
+ * variant, but accept only exact/starts-with matches. If two different entries
+ * tie at the best score, return no match rather than guessing between them.
+ *
+ * MAL also has a user score, but this project deliberately keeps meta_score
+ * AniList-only; the score is parsed by neither this source nor the UI.
+ */
+const MAL_BASE = 'https://myanimelist.net';
+
+function malAlternativeTitle(page, label) {
+  const m = new RegExp(
+    `<span\\b[^>]*class="[^"]*dark_text[^"]*"[^>]*>\\s*${label}:\\s*</span>([\\s\\S]*?)</div>`,
+    'i'
+  ).exec(page);
+  return m ? stripHtml(m[1]).trim() : '';
+}
+
+function malSeriesCandidate(page, hit, query) {
+  // A redirected/error page must not be mistaken for the requested series.
+  // Check both the canonical host and the id, rather than trusting a substring
+  // in an arbitrary URL. MAL may append the romanized slug after the id.
+  let pageUrl;
+  try {
+    pageUrl = new URL(metaContent(page, 'og:url'));
+  } catch {
+    return null;
+  }
+  const expectedPath = `/manga/${hit.id}`;
+  if (
+    !['http:', 'https:'].includes(pageUrl.protocol) ||
+    !['myanimelist.net', 'www.myanimelist.net'].includes(pageUrl.hostname) ||
+    !(pageUrl.pathname === expectedPath || pageUrl.pathname.startsWith(`${expectedPath}/`))
+  ) {
+    return null;
+  }
+
+  const typeM = /<span\b[^>]*class="[^"]*dark_text[^"]*"[^>]*>\s*Type:\s*<\/span>([\s\S]*?)<\/div>/i.exec(
+    page
+  );
+  const type = stripHtml(typeM ? typeM[1] : '').trim();
+  // A same-named light novel is not a manga match. This also disambiguates
+  // MAL's separate manga/novel entries instead of guessing between them.
+  if (!/^(manga|manhwa|manhua|webtoon|web ?comic|doujinshi|one shot)$/i.test(type)) return null;
+
+  const romanized = metaContent(page, 'og:title');
+  const english = malAlternativeTitle(page, 'English');
+  const japanese = malAlternativeTitle(page, 'Japanese');
+  const titles = [...new Set([english, romanized, japanese, hit.matchTitle].filter(Boolean))];
+  let matchTitle = '';
+  let score = 0;
+  for (const title of titles) {
+    const s = matchScore(query, title);
+    if (s > score) {
+      matchTitle = title;
+      score = s;
+    }
+  }
+
+  const descM = /<span\b[^>]*itemprop="description"[^>]*>([\s\S]*?)<\/span>/i.exec(page);
+  const description =
+    stripHtml(descM ? descM[1] : '') || stripHtml(metaContent(page, 'og:description')) || null;
+
+  // Restrict genre extraction to the Genres information block: MAL also has
+  // a separate Theme block whose itemprop is the same.
+  const genreBlock =
+    /<span\b[^>]*class="[^"]*dark_text[^"]*"[^>]*>\s*Genres:\s*<\/span>([\s\S]*?)<\/div>/i.exec(
+      page
+    )?.[1] || '';
+  const genreNames = [];
+  for (const m of genreBlock.matchAll(/<span\b([^>]*)>([\s\S]*?)<\/span>/gi)) {
+    if (htmlAttr(m[1], 'itemprop').toLowerCase() === 'genre') {
+      const name = stripHtml(m[2]).trim();
+      if (name) genreNames.push(name);
+    }
+  }
+  if (!genreNames.length) {
+    for (const a of htmlAnchors(genreBlock)) {
+      if (!a.href.includes('/manga/genre/')) continue;
+      const name = (a.title || a.text).trim();
+      if (name) genreNames.push(name);
+    }
+  }
+
+  let coverUrl = metaContent(page, 'og:image') || null;
+  if (coverUrl?.startsWith('//')) coverUrl = 'https:' + coverUrl;
+  return {
+    matchTitle,
+    otherTitles: titles.filter((t) => t !== matchTitle),
+    description,
+    coverUrl,
+    genres: [...new Set(genreNames)].slice(0, 8),
+    source: 'myanimelist',
+    ref: hit.id,
+    score,
+  };
+}
+
+async function searchMyAnimeList(query) {
+  const html = await fetchHtml(`${MAL_BASE}/manga.php?q=${encodeURIComponent(query)}`, {
+    ua: BROWSER_UA,
+    retries: 2,
+    referer: `${MAL_BASE}/`,
+    source: 'myanimelist',
+  });
+  const hits = [];
+  const seen = new Set();
+  for (const a of htmlAnchors(html)) {
+    const classes = a.className.split(/\s+/);
+    if (!classes.includes('hoverinfo_trigger') || !classes.includes('fw-b')) continue;
+    const id = /\/manga\/(\d+)(?:\/|$)/.exec(a.href)?.[1];
+    if (!id || seen.has(id) || !a.text.trim()) continue;
+    seen.add(id);
+    hits.push({ id, matchTitle: a.text.trim(), score: matchScore(query, a.text) });
+  }
+  if (isBotChallenge(html)) throw new Error('MyAnimeList returned a bot challenge');
+  if (!hits.length) return null;
+  hits.sort((a, b) => b.score - a.score);
+
+  // Search results usually show only the romanized title, so an English-title
+  // match can be hiding behind a lower-scoring hit. Check every hit when the
+  // result set is small. For a large set, hold it rather than guessing while
+  // leaving an uninspected entry that could tie the best match.
+  const MAX_MAL_CHECKS = 8;
+  if (hits.length > MAX_MAL_CHECKS) return null;
+  const accepted = [];
+  let lastError = null;
+  for (const hit of hits) {
+    let page;
+    try {
+      page = await fetchHtml(`${MAL_BASE}/manga/${hit.id}/`, {
+        ua: BROWSER_UA,
+        retries: 2,
+        referer: `${MAL_BASE}/`,
+        source: 'myanimelist',
+      });
+      if (isBotChallenge(page)) throw new Error('MyAnimeList returned a bot challenge');
+    } catch (err) {
+      lastError = err;
+      continue;
+    }
+    const candidate = malSeriesCandidate(page, hit, query);
+    if (candidate?.score >= 2) accepted.push(candidate);
+  }
+  // An uninspected/unreadable entry could be an equal-best match. Do not turn
+  // a partial lookup into a confident no-match or choose between the hits we
+  // happened to read successfully.
+  if (lastError) throw lastError;
+  if (!accepted.length) return null;
+  accepted.sort((a, b) => b.score - a.score);
+  const bestScore = accepted[0].score;
+  // Equal best scores from different MAL entries are ambiguous, even if one
+  // happens to be listed first. Leave the title for a human review.
+  if (accepted.filter((c) => c.score === bestScore).length > 1) return null;
+  return accepted[0];
+}
+
+/**
+ * Fanfox (manga) — cover, genres and the full `.fullcontent` synopsis. Its
+ * fast search is server-rendered through the `title` parameter (the `name`
+ * parameter is the advanced form). Unknown slugs redirect to search, so the
+ * series page is verified through og:url and its "… Manga" og:title.
+ * Fanfox has no rating field used here; meta_score remains AniList-only.
+ */
+const FF_BASE = 'https://fanfox.net';
+
+function fanfoxExcluded(slug, title) {
+  return (
+    /\b(?:delete|deleted|novel)\b/i.test(title) ||
+    /(?:^|_)(?:delete|deleted|novel)(?:_|$)/i.test(slug)
+  );
+}
+
+async function searchFanfox(query) {
+  const html = await fetchHtml(
+    `${FF_BASE}/search?title=${encodeURIComponent(query)}&name_method=cw&sort=views&order=za`,
+    { ua: BROWSER_UA, retries: 2, referer: `${FF_BASE}/`, source: 'fanfox' }
+  );
+  const bySlug = new Map();
+  for (const a of htmlAnchors(html)) {
+    const slug = /^\/manga\/([^"/]+)\/$/.exec(a.href)?.[1];
+    const title = a.title.trim();
+    if (!slug || !title || fanfoxExcluded(slug, title)) continue;
+    if (!bySlug.has(slug)) {
+      bySlug.set(slug, { slug, matchTitle: title, score: matchScore(query, title) });
+    }
+  }
+  if (isBotChallenge(html)) throw new Error('Fanfox returned a bot challenge');
+  if (!bySlug.size) return null;
+  const hits = [...bySlug.values()].sort((a, b) => b.score - a.score);
+  if (hits[0].score < 2) return null;
+  // Do not choose between two equally good, different series.
+  if (hits.filter((h) => h.score === hits[0].score).length > 1) return null;
+  const best = hits[0];
+
+  const page = await fetchHtml(`${FF_BASE}/manga/${best.slug}/`, {
+    ua: BROWSER_UA,
+    retries: 2,
+    referer: `${FF_BASE}/`,
+    source: 'fanfox',
+  });
+  if (isBotChallenge(page)) throw new Error('Fanfox returned a bot challenge');
+  let pageUrl;
+  try {
+    pageUrl = new URL(metaContent(page, 'og:url'));
+  } catch {
+    return null;
+  }
+  const pageTitle = metaContent(page, 'og:title');
+  if (fanfoxExcluded(best.slug, pageTitle)) return null;
+  // Fanfox's canonical og:url can still use the legacy mangafox.me host.
+  // Accept either canonical host, but require the exact series path and a
+  // matching “… Manga” title; a search-result slug alone is not enough.
+  const expectedPath = `/manga/${best.slug}`;
+  if (
+    !['http:', 'https:'].includes(pageUrl.protocol) ||
+    !['fanfox.net', 'www.fanfox.net', 'mangafox.me', 'www.mangafox.me'].includes(pageUrl.hostname) ||
+    pageUrl.pathname.replace(/\/+$/, '') !== expectedPath ||
+    !/\bManga$/i.test(pageTitle)
+  ) {
+    return null;
+  }
+  const title = pageTitle.replace(/\s+Manga$/i, '').trim();
+  // The page title, not merely the search-result title, must vouch for the
+  // match. Otherwise a redirect or a reused slug could import the wrong work.
+  const score = matchScore(query, title);
+  if (score < 2) return null;
+
+  const fullM = /<p\b[^>]*class="[^"]*fullcontent[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(page);
+  const detailM = /<p\b[^>]*class="[^"]*detail-info-right-content[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(page);
+  const description =
+    stripHtml(fullM ? fullM[1] : detailM ? detailM[1] : '')
+      .replace(/\s*more$/i, '')
+      .trim() || null;
+
+  const genreBlock =
+    /<p\b[^>]*class="[^"]*detail-info-right-tag-list[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(page)?.[1] ||
+    '';
+  const genres = [
+    ...new Set(
+      htmlAnchors(genreBlock)
+        .map((a) => (a.title || a.text).trim())
+        .filter(Boolean)
+    ),
+  ].slice(0, 8);
+
+  let coverUrl = metaContent(page, 'og:image') || null;
+  if (coverUrl?.startsWith('//')) coverUrl = 'https:' + coverUrl;
+  return {
+    matchTitle: title || best.matchTitle,
+    otherTitles: best.matchTitle !== title ? [best.matchTitle] : [],
+    description,
+    coverUrl,
+    genres,
+    source: 'fanfox',
+    ref: best.slug,
+    score,
+    coverReferer: `${FF_BASE}/`,
   };
 }
 
@@ -584,15 +933,23 @@ function sourcesFor(t) {
     return [searchWikipedia];
   }
   if (t.category === 'Manga') {
-    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. MangaTown
-    // joins after the databases: it is the site the download driver reads
-    // from, and carries synopses and covers under the titles the shelf files
-    // actually use, for works AniList/MangaDex don't know. Wikipedia only
-    // joins when its article reads like the work (see searchWikipedia-
-    // Manga); Open Library never joins: a book titled like a manga is far
-    // more often an unrelated book than the print edition, and no description
-    // beats a wrong one.
-    return [searchAnilist, searchMangaDex, searchMangaTown, searchWikipediaManga];
+    // Any format — image folders, CBZ, or a PDF/EPUB manhwa dump. MangaTown,
+    // MyAnimeList and Fanfox join after the databases: they carry synopses and
+    // covers under the titles the shelf files actually use, for works the
+    // databases don't know. All three require exact/starts-with matches (and
+    // MAL additionally requires a manga format); ambiguous ties stay empty.
+    // Wikipedia only joins when its article reads like the work (see
+    // searchWikipedia-Manga); Open Library never joins: a book titled like a
+    // manga is far more often an unrelated book than the print edition, and no
+    // description beats a wrong one.
+    return [
+      searchAnilist,
+      searchMangaDex,
+      searchMangaTown,
+      searchMyAnimeList,
+      searchFanfox,
+      searchWikipediaManga,
+    ];
   }
   if (t.category === 'Comics') {
     const comicFirst = [];
@@ -612,6 +969,8 @@ const CHAIN_IDS = new Map([
   [searchAnilist, 'anilist'],
   [searchMangaDex, 'mangadex'],
   [searchMangaTown, 'mangatown'],
+  [searchMyAnimeList, 'myanimelist'],
+  [searchFanfox, 'fanfox'],
   [searchWikipedia, 'wikipedia'],
   [searchWikipediaManga, 'wikipedia'],
   [searchOpenLibrary, 'openlibrary'],
@@ -756,7 +1115,7 @@ export async function setManualMetadata(titleId, body) {
     if (!fresh) {
       return {
         status: 422,
-        error: 'Cover download failed (unreachable host, non-image response, or expired URL). Nothing was changed — try a coverReferer if the host gates on it (e.g. MangaTown).',
+        error: 'Cover download failed (unreachable host, non-image response, or expired URL). Nothing was changed — try a coverReferer if the host gates on it (e.g. MangaTown/Fanfox).',
       };
     }
     coverSpec = fresh;

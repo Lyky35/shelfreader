@@ -37,8 +37,9 @@ No tracking, no telemetry, no DRM dance — your files, your server.
     and the chapter you just finished is **marked read automatically**.
 - **Metadata** — one click fills a title's description, cover, genres and —
   for manga — its AniList rating from public APIs (Open Library & Wikipedia
-  for books, Wikipedia / optional ComicVine for comics, AniList / MangaDex
-  for manga); stored locally, so the shelf works offline afterwards.
+  for books, Wikipedia / optional ComicVine for comics, AniList / MangaDex /
+  MangaTown / MyAnimeList / Fanfox for manga); stored locally, so the shelf
+  works offline afterwards.
 - **Title pages** — every card opens a detail page with cover, synopsis,
   chapter list and your progress; reading starts from there. **Click any
   chapter in the list to open the reader right at it.**
@@ -238,12 +239,12 @@ the rest:
   description (and every manga missing a rating), with live progress.
 
 Lookups also pick up **genres** (AniList's genre list, MangaDex genre tags,
-Open Library subjects), which the shelf exposes as a genre filter — browse
-just the Adventure or Fantasy manga, say — and the title detail page shows
-as tags. Manga matches additionally carry AniList's **mean user rating**
-(0–100), shown as a ★ badge on cards and the title page, with a **Rating**
-sort in the library. Books have no free rating source, so they simply stay
-unrated.
+MangaTown/MyAnimeList/Fanfox tags, Open Library subjects), which the shelf
+exposes as a genre filter — browse just the Adventure or Fantasy manga, say —
+and the title detail page shows them as tags. Manga matches additionally
+carry AniList's **mean user rating** (0–100), shown as a ★ badge on cards and
+the title page, with a **Rating** sort in the library. MyAnimeList and Fanfox
+do not feed ratings into `meta_score`; books simply stay unrated.
 
 Where the data comes from (no API keys, no accounts — except optional
 ComicVine):
@@ -251,13 +252,15 @@ ComicVine):
 | Content                   | Source(s)                                                |
 | ------------------------- | -------------------------------------------------------- |
 | books (Books category)    | Open Library → **Wikipedia**                             |
-| manga (Manga category — image folders, CBZ, **and PDF/EPUB manhwa dumps**) | AniList → MangaDex → **Wikipedia** → Open Library |
+| manga (Manga category — image folders, CBZ, **and PDF/EPUB manhwa dumps**) | AniList → MangaDex → MangaTown → MyAnimeList → Fanfox → **Wikipedia** |
 | comics (Comics category)  | ComicVine* → **Wikipedia** → Open Library → MangaDex → AniList |
-| magazines (Mags category) | **Wikipedia** → Open Library                            |
+| magazines (Mags category) | **Wikipedia**                                              |
 
 The **category** decides the sources, not the file format — so a manhwa PDF
-in your Manga folder is looked up on AniList/MangaDex like any other manga,
-not sent to Open Library (which only knows books).
+in your Manga folder is looked up on the manga chain like any other manga,
+not sent to Open Library (which only knows books). MangaTown, MyAnimeList and
+Fanfox accept only exact/starts-with title matches; MyAnimeList also requires
+a manga format, and ambiguous ties are left for manual review.
 
 \* ComicVine is used when `COMICVINE_API_KEY` is set (free signup at
 comicvine.gamespot.com/api) — it's the most complete comics database.
@@ -359,7 +362,7 @@ metadata can be corrected by hand instead of waiting for a better match:
 curl -s -H "X-API-KEY: $KEY" 'http://host:3000/api/metadata/search?q=Superior&category=Manga'
 
 # apply: any of description, genres, meta_source, meta_ref, meta_score,
-# coverUrl (+ coverReferer for hosts that gate on it, e.g. MangaTown)
+# coverUrl (+ coverReferer for hosts that gate on it, e.g. MangaTown/Fanfox)
 curl -s -X PUT -H "X-API-KEY: $KEY" -H 'Content-Type: application/json' \
   -d '{"description":"...","meta_source":"mangatown","meta_ref":"superior","coverUrl":"https://..."}' \
   http://host:3000/api/title/18350/metadata
