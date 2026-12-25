@@ -347,6 +347,7 @@ All `/api/*` routes except auth require the session cookie:
 - `POST /api/title/:id/metadata`, `POST /api/metadata/fetch-all`, `GET /api/metadata/status`
 - `PUT /api/title/:id/metadata` — manual metadata override (see below)
 - `GET /api/metadata/search?q=&category=` — one best candidate per source, for hand-fixing
+- `POST /api/metadata/restart-worker` — kills and resets the metadata worker thread (emergency exit when it wedges; same auth as the metadata routes)
 
 ### Manual metadata
 

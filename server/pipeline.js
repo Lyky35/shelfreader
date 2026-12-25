@@ -141,6 +141,36 @@ export function metadataStatus() {
   };
 }
 
+/**
+ * Emergency exit for a wedged metadata worker: kills the thread and clears
+ * every queued/in-flight bit of state. Every network call in the chain has a
+ * hard timeout, so a worker that goes silent without crashing is a wedged
+ * thread — and there is no other way to recover it short of restarting the
+ * whole server. Single-title waiters are rejected, the bulk-job window is
+ * reset, and the next fetch/rescan spawns a fresh worker.
+ */
+export function restartMetadataWorker() {
+  const before = metadataStatus();
+  const old = metaWorker;
+  metaWorker = null;
+  inFlight.clear();
+  for (const waiters of requestWaiters.values()) {
+    for (const w of waiters) {
+      clearTimeout(w.timer);
+      w.reject(new Error('Metadata worker was restarted.'));
+    }
+  }
+  requestWaiters.clear();
+  resetMetaJob();
+  if (old) {
+    // Detach handlers before killing the thread so its exit/error events can't
+    // reach failWorker and wipe the state of a worker already respawned.
+    old.removeAllListeners();
+    void old.terminate().catch(() => {});
+  }
+  return { before, killed: !!old };
+}
+
 function ensureMetaWorker() {
   if (metaWorker) return metaWorker;
   metaWorker = new Worker(path.join(__dirname, 'metadata-worker.js'), {

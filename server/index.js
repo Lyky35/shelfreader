@@ -14,6 +14,7 @@ import {
   fetchOneMetadata,
   resetMetaJob,
   metadataStatus,
+  restartMetadataWorker,
 } from './pipeline.js';
 import {
   hashPassword,
@@ -733,6 +734,20 @@ app.post('/api/metadata/fetch-all', requireAuth, (req, res) => {
 
 app.get('/api/metadata/status', requireAuth, (req, res) => {
   res.json(metadataStatus());
+});
+
+// Emergency exit for a wedged metadata worker thread (see
+// restartMetadataWorker in pipeline.js): one API call clears the hung thread
+// and all queued state, so a hang no longer requires restarting the server.
+app.post('/api/metadata/restart-worker', requireMetaAuth, (req, res) => {
+  const { before, killed } = restartMetadataWorker();
+  res.json({
+    ok: true,
+    killed,
+    wasRunning: before.running,
+    pendingBefore: before.total,
+    status: metadataStatus(),
+  });
 });
 
 // ---------- content serving ----------
