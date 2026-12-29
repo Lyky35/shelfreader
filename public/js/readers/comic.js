@@ -24,7 +24,7 @@ export async function start(ctx) {
 
   stage.innerHTML = `
     <div class="comic-wrap" data-wrap>
-      <div class="comic-viewport" data-viewport>
+      <div class="comic-viewport" data-viewport tabindex="0">
         <img class="comic-img" alt="" draggable="false" data-img>
         <div class="comic-loading" data-loading hidden>Loading&hellip;</div>
       </div>
@@ -259,23 +259,32 @@ export async function start(ctx) {
     ctx.chapterSelect.onchange = () => gotoChapter(Number(ctx.chapterSelect.value) - 1);
   }
 
-  // keyboard
+  // keyboard — mirrors the PDF reader: left/right/space/PageUp/PageDown
+  // turn the page; up/down scroll natively (the viewport is a focusable
+  // scroll container); Home/End jump to the ends of the chapter.
   const onKey = (e) => {
     if (e.target instanceof Element && e.target.matches('input, select, textarea')) return;
     switch (e.key) {
       case 'ArrowRight':
-      case 'ArrowDown':
       case ' ':
       case 'PageDown':
         e.preventDefault();
         goto(1);
         break;
       case 'ArrowLeft':
-      case 'ArrowUp':
       case 'PageUp':
         e.preventDefault();
         goto(-1);
         break;
+      case 'ArrowDown':
+      case 'ArrowUp': {
+        // Scrolling is the browser's job, not ours: the viewport is a native
+        // scroll container, so the browser's own key scrolling applies. If
+        // focus sits on a control, move it to the viewport so the native
+        // scroll has somewhere to go. Never preventDefault, never animated.
+        if (document.activeElement !== viewport) viewport.focus({ preventScroll: true });
+        break;
+      }
       case 'Home':
         e.preventDefault();
         gotoChapter(chIdx, 1);
@@ -363,6 +372,9 @@ export async function start(ctx) {
   }
   if (ctx.chapterSelect) ctx.chapterSelect.value = String(chIdx + 1); ctx.syncChapterUI?.();
   show();
+  // Give the viewport focus so the browser's native key scrolling works right
+  // away (up/down scroll the page; left/right/space still turn it).
+  viewport.focus({ preventScroll: true });
 
   return () => {
     window.removeEventListener('keydown', onKey);

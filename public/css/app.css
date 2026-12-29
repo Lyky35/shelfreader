@@ -566,6 +566,10 @@ body.reading { overflow: hidden; }
   overflow: auto;
   min-width: 0;
 }
+/* the viewport is focusable so the browser's native key scrolling works
+   (same pattern as .pdf-stage); ring only for keyboard focus */
+.comic-viewport:focus { outline: none; }
+.comic-viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .comic-img {
   margin: auto;
   max-width: 100%;
