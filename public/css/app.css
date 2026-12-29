@@ -549,15 +549,25 @@ body.reading { overflow: hidden; }
 .pageind { font-size: 14px; color: #c3c8d2; min-width: 90px; text-align: center; }
 
 /* comic */
+/* The wrap is the positioning context: the tap zones and the loading
+   overlay stay pinned to the visible area while the viewport scrolls. */
+.comic-wrap {
+  flex: 1;
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+/* overflow:auto + margin:auto on the page: centered while it fits and
+   fully scrollable once zoom makes it larger (flex centering clips it —
+   the same trick .pdf-stage uses). */
 .comic-viewport {
   flex: 1;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
+  overflow: auto;
   min-width: 0;
 }
 .comic-img {
+  margin: auto;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;

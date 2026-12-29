@@ -1,18 +1,35 @@
-import { esc } from '../util.js';
+import { api, esc } from '../util.js';
 
 /**
- * Page-by-page reader for image-folder chapters and CBZ archives
- * (comics & manga). Remembers chapter + page per user.
- */
+  Page-by-page reader for image-folder chapters and CBZ archives
+  (comics & manga). Remembers chapter + page per user.
+
+  Zoom: the page fits the viewport at 100% (as before); zooming in scales
+  the page up and the viewport scrolls. Controls: the −/+ buttons in the
+  reader bar, Ctrl/Cmd+wheel, and pinch. The zoom level is remembered per
+  user, per title — across chapter switches too (same pattern as the PDF
+  reader).
+*/
+
+// ---- zoom: remembered per user, per title ----
+// Deeper ceiling than the PDF reader's (4x): an <img> has no canvas pixel
+// limits, and vertical webtoon strips are height-constrained by the fit, so
+// reaching a readable width needs more headroom.
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 8;
+const ZOOM_STEP = 1.25;
+
 export async function start(ctx) {
-  const { title, chapters, stage, foot, save } = ctx;
+  const { title, chapters, stage, foot, extra, save } = ctx;
 
   stage.innerHTML = `
-    <div class="comic-viewport" data-viewport>
-      <img class="comic-img" alt="" draggable="false" data-img>
+    <div class="comic-wrap" data-wrap>
+      <div class="comic-viewport" data-viewport>
+        <img class="comic-img" alt="" draggable="false" data-img>
+        <div class="comic-loading" data-loading hidden>Loading&hellip;</div>
+      </div>
       <div class="comic-zone left" title="Previous page"></div>
       <div class="comic-zone right" title="Next page"></div>
-      <div class="comic-loading" data-loading hidden>Loading&hellip;</div>
     </div>`;
 
   foot.innerHTML = `
@@ -28,10 +45,113 @@ export async function start(ctx) {
   const prevBtn = foot.querySelector('[data-prev]');
   const nextBtn = foot.querySelector('[data-next]');
 
+  // ---- zoom controls (the reader bar's extra slot may already hold the
+  //      chapter selector — insert, and later remove, ours beside it) ----
+  extra.querySelector('[data-comiczoom]')?.remove();
+  extra.insertAdjacentHTML(
+    'afterbegin',
+    `<span data-comiczoom style="display:inline-flex;align-items:center;gap:6px;">
+      <button class="btn small" data-zoom-out title="Zoom out">&minus;</button>
+      <span class="zoomind" data-zoomind>100%</span>
+      <button class="btn small" data-zoom-in title="Zoom in">+</button>
+    </span>`
+  );
+  const zoomInd = extra.querySelector('[data-zoomind]');
+  const zoomInBtn = extra.querySelector('[data-zoom-in]');
+  const zoomOutBtn = extra.querySelector('[data-zoom-out]');
+
   let chIdx = 0;
   let page = 1;
+  let zoom = 1; // 1 = fit the viewport; >1 scales the page up
 
-  const chapter = () => chapters[chIdx];
+  // ---- restore this user's zoom for this title ----
+  let userName = '';
+  try {
+    userName = (await api('/api/me')).user?.username || '';
+  } catch {
+    // not fatal — fall back to a shared key
+  }
+  const viewKey = `shelfreader.comicview.${userName || 'anon'}.${title.id}`;
+  try {
+    const z = parseFloat(JSON.parse(localStorage.getItem(viewKey) || '{}').zoom);
+    if (Number.isFinite(z)) zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+  } catch {
+    // private mode / storage blocked — zoom just won't persist
+  }
+
+  function paintZoomState() {
+    zoomInd.textContent = `${Math.round(zoom * 100)}%`;
+    zoomInBtn.disabled = zoom >= ZOOM_MAX;
+    zoomOutBtn.disabled = zoom <= ZOOM_MIN;
+  }
+  function rememberZoom() {
+    try {
+      localStorage.setItem(viewKey, JSON.stringify({ zoom }));
+    } catch {
+      // ignore
+    }
+    paintZoomState();
+  }
+  paintZoomState();
+
+  /**
+    Scale the current page around its contain-fit size. At zoom 1 the CSS
+    fit (max-width/max-height + object-fit) applies, exactly as before;
+    beyond that the page gets an explicit size and the viewport scrolls.
+    Every page can have different dimensions, so the fit is recomputed
+    from the loaded image's natural size.
+  */
+  function applyZoom() {
+    const nw = img.naturalWidth;
+    const nh = img.naturalHeight;
+    if (!nw || !nh) return;
+    if (zoom === 1) {
+      img.style.width = '';
+      img.style.height = '';
+      img.style.maxWidth = '';
+      img.style.maxHeight = '';
+      return;
+    }
+    const vw = Math.max(100, viewport.clientWidth);
+    const vh = Math.max(100, viewport.clientHeight);
+    const fit = Math.min(vw / nw, vh / nh);
+    img.style.maxWidth = 'none';
+    img.style.maxHeight = 'none';
+    img.style.width = `${Math.round(nw * fit * zoom)}px`;
+    img.style.height = `${Math.round(nh * fit * zoom)}px`;
+  }
+
+  function zoomFrac() {
+    const max = viewport.scrollHeight - viewport.clientHeight;
+    return max > 0 ? Math.min(1, Math.max(0, viewport.scrollTop / max)) : 0;
+  }
+  function applyZoomFrac(f) {
+    const max = viewport.scrollHeight - viewport.clientHeight;
+    viewport.scrollTop = max > 0 ? f * max : 0;
+  }
+
+  /** Change the zoom, keeping the reader's place on the page. */
+  function setZoom(z, persist = true) {
+    const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+    if (next === zoom) return;
+    const f = zoomFrac();
+    zoom = next;
+    if (persist) rememberZoom();
+    else paintZoomState();
+    applyZoom();
+    applyZoomFrac(f);
+  }
+
+  zoomInBtn.onclick = () => setZoom(zoom * ZOOM_STEP);
+  zoomOutBtn.onclick = () => setZoom(zoom / ZOOM_STEP);
+
+  // Ctrl/Cmd + wheel zooms; a plain wheel scrolls the page natively.
+  const onWheel = (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    setZoom(zoom * (e.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP));
+  };
+  viewport.addEventListener('wheel', onWheel, { passive: false });
 
   function overallPercent() {
     const counts = chapters.map((c) => c.page_count);
@@ -43,6 +163,8 @@ export async function start(ctx) {
     const len = chapter().page_count || 1;
     return Math.min(100, ((chIdx + page / len) / chapters.length) * 100);
   }
+
+  const chapter = () => chapters[chIdx];
 
   function updateSub() {
     const c = chapter();
@@ -57,8 +179,13 @@ export async function start(ctx) {
     const c = chapter();
     const max = c.page_count || 1;
     loading.hidden = false;
+    viewport.scrollTop = 0; // a new page starts at the top
     img.src = `/api/chapter/${c.id}/page/${page}`;
-    if (img.complete && img.naturalWidth > 0) loading.hidden = true; // cached
+    if (img.complete && img.naturalWidth > 0) {
+      // cached — apply the zoom to the new page's dimensions right away
+      loading.hidden = true;
+      applyZoom();
+    }
     curEl.textContent = String(page);
     totEl.textContent = c.page_count ? String(c.page_count) : '?';
     prevBtn.disabled = page <= 1 && chIdx <= 0;
@@ -80,6 +207,7 @@ export async function start(ctx) {
 
   img.onload = () => {
     loading.hidden = true;
+    applyZoom();
   };
   img.onerror = () => {
     loading.textContent = 'Could not load this page.';
@@ -143,6 +271,7 @@ export async function start(ctx) {
         goto(1);
         break;
       case 'ArrowLeft':
+      case 'ArrowUp':
       case 'PageUp':
         e.preventDefault();
         goto(-1);
@@ -159,19 +288,62 @@ export async function start(ctx) {
   };
   window.addEventListener('keydown', onKey);
 
-  // touch swipe
+  // touch: one finger swipes between pages, two fingers pinch-zoom
   let touchX = null;
+  let pinchDist = null;
+  let pinchZoom = 1;
+  const pinchDistance = (e) =>
+    Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
   const onTouchStart = (e) => {
-    touchX = e.touches.length === 1 ? e.touches[0].clientX : null;
+    if (e.touches.length === 1) {
+      touchX = e.touches[0].clientX;
+      pinchDist = null;
+    } else if (e.touches.length === 2) {
+      touchX = null;
+      pinchDist = pinchDistance(e);
+      pinchZoom = zoom;
+    }
+  };
+  const onTouchMove = (e) => {
+    if (pinchDist == null || e.touches.length !== 2) return;
+    e.preventDefault(); // stop the browser's own page zoom
+    const d = pinchDistance(e);
+    if (d <= 0 || pinchDist <= 0) return;
+    const f = zoomFrac();
+    zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, pinchZoom * (d / pinchDist)));
+    applyZoom();
+    applyZoomFrac(f);
+    paintZoomState();
   };
   const onTouchEnd = (e) => {
+    if (pinchDist != null) {
+      pinchDist = null;
+      rememberZoom();
+      return;
+    }
     if (touchX == null || !e.changedTouches.length) return;
     const dx = e.changedTouches[0].clientX - touchX;
     touchX = null;
     if (Math.abs(dx) > 60) goto(dx < 0 ? 1 : -1);
   };
   viewport.addEventListener('touchstart', onTouchStart, { passive: true });
+  viewport.addEventListener('touchmove', onTouchMove, { passive: false });
   viewport.addEventListener('touchend', onTouchEnd, { passive: true });
+
+  // re-fit on window resize, keeping the reader's place on the page
+  let resizeTimer = null;
+  const onResize = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      const f = zoomFrac();
+      applyZoom();
+      applyZoomFrac(f);
+    }, 200);
+  };
+  window.addEventListener('resize', onResize);
 
   // resume where the user left off — unless the reader was explicitly
   // restarted on a particular chapter (mixed-format titles switch per chapter)
@@ -194,7 +366,12 @@ export async function start(ctx) {
 
   return () => {
     window.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', onResize);
+    viewport.removeEventListener('wheel', onWheel);
     viewport.removeEventListener('touchstart', onTouchStart);
+    viewport.removeEventListener('touchmove', onTouchMove);
     viewport.removeEventListener('touchend', onTouchEnd);
+    clearTimeout(resizeTimer);
+    extra.querySelector('[data-comiczoom]')?.remove();
   };
 }
