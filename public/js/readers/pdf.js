@@ -109,7 +109,20 @@ export async function start(ctx) {
   };
   rememberView();
 
-  const doc = await pdfjs.getDocument({ url: `/api/chapter/${chapter.id}/file` }).promise;
+  // The server serves pdfjs-dist's asset directories under /vendor/pdfjs
+  // (see server/index.js): build/ at the root, plus wasm/, cmaps/,
+  // standard_fonts/ and iccs/ as sub-mounts. Without these URLs pdf.js
+  // cannot load the OpenJPEG/JBIG2/qcms wasm decoders or CJK CMaps —
+  // scanned PDFs with JPEG2000 pages then render as blank white pages.
+  // Every URL must carry a trailing slash (pdf.js concatenates the file
+  // name onto it).
+  const doc = await pdfjs.getDocument({
+    url: `/api/chapter/${chapter.id}/file`,
+    cMapUrl: '/vendor/pdfjs/cmaps/',
+    standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+    wasmUrl: '/vendor/pdfjs/wasm/',
+    iccUrl: '/vendor/pdfjs/iccs/',
+  }).promise;
   const numPages = doc.numPages;
   totEl.textContent = String(numPages);
   pageInput.max = String(numPages);

@@ -44,9 +44,22 @@ app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 
 // ---------- vendor libraries (served to the browser from node_modules) ----------
+// pdf.js needs more than the build directory: the decoder wasm (openjpeg,
+// jbig2, qcms), CMaps, standard fonts and ICC profiles live in sibling
+// directories of the package. readers/pdf.js points at these mounts —
+// without them JPEG2000/JBIG2 scans render as blank pages. A missed
+// express.static mount falls through to the next one, so the specific
+// sub-mounts are registered before the general one.
+const pdfjsDist = path.join(ROOT, 'node_modules', 'pdfjs-dist');
+for (const dir of ['wasm', 'cmaps', 'standard_fonts', 'iccs']) {
+  app.use(
+    `/vendor/pdfjs/${dir}`,
+    express.static(path.join(pdfjsDist, dir), { maxAge: '7d' })
+  );
+}
 app.use(
   '/vendor/pdfjs',
-  express.static(path.join(ROOT, 'node_modules', 'pdfjs-dist', 'build'), { maxAge: '7d' })
+  express.static(path.join(pdfjsDist, 'build'), { maxAge: '7d' })
 );
 app.use(
   '/vendor/epubjs',
