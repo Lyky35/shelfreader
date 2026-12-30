@@ -235,7 +235,7 @@ function progressLabel(t) {
   if (p.finished) return '<span class="fin">✓ Finished</span>';
   const pct = Math.round(p.percent || 0);
   let where = '';
-  if (t.chapter_count > 1 && p.chapter_idx) {
+  if (t.chapter_count >= 1 && p.chapter_idx) {
     where = `Ch. ${p.chapter_idx}${p.chapter_pages ? ` · p. ${p.page ?? '?'}/${p.chapter_pages}` : ''}`;
   } else if (p.page) {
     where = `Page ${p.page}`;
@@ -720,7 +720,7 @@ async function renderTitleDetail(id) {
         }</div>
         ${t.meta_source ? `<div class="td-src dim">Metadata from ${esc(t.meta_source)}</div>` : ''}
         ${
-          chapters.length > 1
+          chapters.length > 0
             ? `<div class="td-chapters">
                  <h2>Chapters</h2>
                  <ol>${chapters
