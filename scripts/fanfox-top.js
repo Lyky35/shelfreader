@@ -537,6 +537,8 @@ async function downloadSeries(series, libraryDir, stateFile, state, opts) {
           await pause(jitter(REST_LONG));
           sinceRest = 0;
         }
+      } else {
+        continue; // exists on disk — nothing fetched, no pacing needed
       }
     } catch (err) {
       console.log(`  ✗ ${series.folder} ${fmtCh(ch.chText)}: ${err.message} — skipping chapter`);
