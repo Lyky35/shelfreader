@@ -262,9 +262,14 @@ function cardHTML(t) {
         <div class="plabel">${progressLabel(t)}</div>
       </div>`;
   }
+  const later = !!t.marks?.later;
   return `
     <a class="card" href="#/title/${t.id}" title="${esc(t.title)}">
       <div class="cover">${cover}</div>
+      <button type="button" class="card-mark${later ? ' on' : ''}" data-cardmark="${t.id}"
+        title="${later ? 'Remove from read-later list' : 'Add to read-later list'}"
+        aria-label="${later ? 'Remove from read-later list' : 'Add to read-later list'}"
+        aria-pressed="${later ? 'true' : 'false'}">&#x1F516;</button>
       <div class="card-body">
         <div class="card-title">${esc(t.title)}</div>
         ${t.subcat ? `<div class="card-subcat" title="Library folder group">${esc(t.subcat)}</div>` : ''}
@@ -279,6 +284,36 @@ function cardHTML(t) {
       </div>
     </a>`;
 }
+
+// Hover-revealed read-later toggle on library cards. Delegated at the document
+// level so it works wherever cardHTML renders (the library grid and the
+// dashboard), and it stops the click from navigating the card's anchor.
+async function toggleCardLater(btn) {
+  const id = btn.dataset.cardmark;
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/title/${id}/mark`, { method: 'POST', body: { kind: 'later' } });
+    const on = !!res.marks?.later;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const label = on ? 'Remove from read-later list' : 'Add to read-later list';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    toast(on ? 'Added to read later \u{1F516}' : 'Removed from read later.');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('[data-cardmark]');
+  if (!btn) return;
+  e.preventDefault(); // don't let the card anchor navigate
+  e.stopPropagation();
+  void toggleCardLater(btn);
+});
 
 // ---------------------------------------------------------------- dashboard
 
